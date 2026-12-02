@@ -95,6 +95,17 @@ def test_every_query_job_in_a_window_is_reported_once_with_what_it_read_and_wrot
     client.query.assert_not_called()
 
 
+def test_empty_table_reference_preserves_the_job_and_its_valid_reference():
+    query = job('mixed-refs', referencedTables=[
+        {'projectId': 'data-p', 'datasetId': 'sales', 'tableId': 'orders'}, {},
+    ])
+
+    record = source.job_record(query)
+
+    assert record['job_id'] == 'mixed-refs'
+    assert record['referenced_tables'] == ['data-p.sales.orders']
+
+
 def test_sql_text_is_returned_only_when_asked_for_and_other_job_types_are_counted():
     load = bigquery.LoadJob.from_api_repr({'jobReference': {'projectId': 'jobs-p', 'jobId': 'load-1'}, 'configuration': {'load': {}}}, Mock())
     page, = source.job_pages('jobs-p', SINCE, UNTIL, client=client_for([[job('q'), load]]), include_sql=True, all_users=False)
