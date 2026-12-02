@@ -1,0 +1,635 @@
+{
+  "version": 0,
+  "files": {
+    "scripts/benchmark_column_storage.py": [
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 20,
+        "endColumn": 48,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 69,
+        "endColumn": 126,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 42,
+        "endColumn": 96,
+        "lineCount": 1
+      }
+    ],
+    "scripts/validate_column_storage.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 36,
+        "endColumn": 40,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 43,
+        "endColumn": 54,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 43,
+        "endColumn": 66,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 18,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 90,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 18,
+        "lineCount": 1
+      }
+    ],
+    "src/sounding/bq.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 81,
+        "endColumn": 132,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 81,
+        "endColumn": 132,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 81,
+        "endColumn": 132,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 83,
+        "endColumn": 93,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 85,
+        "endColumn": 95,
+        "lineCount": 1
+      },
+      {
+        "rule": "no-matching-overload",
+        "startColumn": 56,
+        "endColumn": 67,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 34,
+        "endColumn": 56,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 12,
+        "endColumn": 85,
+        "lineCount": 1
+      },
+      {
+        "rule": "no-matching-overload",
+        "startColumn": 40,
+        "endColumn": 82,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 23,
+        "endColumn": 50,
+        "lineCount": 1
+      }
+    ],
+    "src/sounding/catalog.py": [
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 22,
+        "endColumn": 35,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 40,
+        "endColumn": 54,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-parameter-default",
+        "startColumn": 51,
+        "endColumn": 80,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-parameter-default",
+        "startColumn": 18,
+        "endColumn": 45,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 8,
+        "endColumn": 31,
+        "lineCount": 1
+      }
+    ],
+    "src/sounding/refresh.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 62,
+        "endColumn": 79,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-iterable",
+        "startColumn": 27,
+        "endColumn": 44,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 29,
+        "endColumn": 40,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 29,
+        "endColumn": 40,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 29,
+        "endColumn": 40,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 29,
+        "endColumn": 40,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 27,
+        "endColumn": 74,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 28,
+        "endColumn": 57,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 29,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 29,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 29,
+        "endColumn": 41,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-iterable",
+        "startColumn": 54,
+        "endColumn": 76,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 36,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-iterable",
+        "startColumn": 19,
+        "endColumn": 41,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 28,
+        "endColumn": 35,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 29,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 29,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 29,
+        "endColumn": 41,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-iterable",
+        "startColumn": 54,
+        "endColumn": 76,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-iterable",
+        "startColumn": 19,
+        "endColumn": 41,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 30,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 30,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 30,
+        "endColumn": 44,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 23,
+        "endColumn": 70,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 28,
+        "endColumn": 29,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 28,
+        "endColumn": 29,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 28,
+        "endColumn": 39,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-iterable",
+        "startColumn": 76,
+        "endColumn": 98,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 32,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 32,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 32,
+        "endColumn": 43,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-iterable",
+        "startColumn": 67,
+        "endColumn": 89,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 16,
+        "endColumn": 45,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 29,
+        "endColumn": 46,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 33,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 26,
+        "endColumn": 51,
+        "lineCount": 1
+      }
+    ],
+    "src/sounding/source.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 36,
+        "endColumn": 138,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 33,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 33,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 33,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 33,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 33,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 33,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 33,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 33,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 49,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 49,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 49,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 49,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 49,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 49,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 49,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 49,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 49,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 49,
+        "endColumn": 58,
+        "lineCount": 1
+      }
+    ],
+    "src/sounding/ui.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 32,
+        "endColumn": 55,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 72,
+        "endColumn": 95,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 72,
+        "endColumn": 93,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 69,
+        "endColumn": 90,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 34,
+        "endColumn": 53,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 34,
+        "endColumn": 53,
+        "lineCount": 1
+      },
+      {
+        "rule": "incompatible-method-override",
+        "startColumn": 8,
+        "endColumn": 40,
+        "lineCount": 1
+      }
+    ],
+    "tests/test_bq.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 38,
+        "endColumn": 46,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 45,
+        "endColumn": 53,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 40,
+        "endColumn": 48,
+        "lineCount": 1
+      }
+    ],
+    "tests/test_catalog.py": [
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 11,
+        "endColumn": 58,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 19,
+        "endColumn": 40,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 32,
+        "endColumn": 44,
+        "lineCount": 1
+      }
+    ],
+    "tests/test_compact_inventory.py": [
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 15,
+        "endColumn": 76,
+        "lineCount": 1
+      }
+    ],
+    "tests/test_mcp.py": [
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 43,
+        "endColumn": 65,
+        "lineCount": 1
+      }
+    ],
+    "tests/test_optional_metadata.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 48,
+        "endColumn": 56,
+        "lineCount": 1
+      }
+    ],
+    "tests/test_refresh.py": [
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 15,
+        "endColumn": 35,
+        "lineCount": 1
+      }
+    ],
+    "tests/test_schema_dedup.py": [
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 15,
+        "endColumn": 76,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 15,
+        "endColumn": 76,
+        "lineCount": 1
+      }
+    ],
+    "tests/test_workload.py": [
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 15,
+        "endColumn": 76,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 15,
+        "endColumn": 116,
+        "lineCount": 1
+      }
+    ]
+  }
+}
