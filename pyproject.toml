@@ -19,8 +19,14 @@ dependencies = [
 sounding = "sounding.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "ty>=1.0.0",
+]
 
 [build-system]
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
+
+[tool.ty.environment]
+python-platform = "linux"

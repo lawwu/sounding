@@ -12,6 +12,7 @@ import hashlib
 import os
 import sys
 import uuid
+from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -221,7 +222,10 @@ def _migrate(path: Path, version: int) -> None:
             except BaseException:
                 con.execute("ROLLBACK")
                 raise
-            version = _version(con)
+            current = _version(con)
+            if current is None or current <= version:
+                raise CatalogVersionError("Migration did not advance the catalog version.")
+            version = current
     message = "Schema storage is deduplicated; existing data and snapshots are unchanged."
     if original_version < 5:
         message += " Fields introduced after your original version remain unknown until harvested."
@@ -235,7 +239,7 @@ def _extract_schema(row):
     if isinstance(resource, str):
         resource = json.loads(resource)
     schema = resource.get("schema") if resource is not None else None
-    if schema is None:
+    if resource is None or schema is None:
         row["schema_hash"] = None
         return row, None
     canonical = json.dumps(schema, sort_keys=True, separators=(",", ":"))
@@ -331,8 +335,8 @@ def connect(path: Path | str | None = None, *, write: bool = False):
 
 
 def save_snapshot(dataset: str, table_rows: list[dict], col_rows: list[dict],
-                  dataset_row: dict | None = None, routine_rows: list[dict] = (),
-                  model_rows: list[dict] = ()) -> int:
+                  dataset_row: dict | None = None, routine_rows: Sequence[dict] = (),
+                  model_rows: Sequence[dict] = ()) -> int:
     """Publish one complete dataset atomically. Failed inserts leave the previous snapshot current."""
     batches = [("tables", table_rows, TABLE_SCHEMA),
                ("datasets", [dataset_row] if dataset_row else [], DATASET_SCHEMA),
@@ -540,7 +544,7 @@ def browse(con) -> dict:
         LEFT JOIN current_tables t USING (dataset, snapshot_id)
         GROUP BY l.dataset, l.snapshot_id, s.taken_at, d.location, d.description ORDER BY l.dataset
     """).fetchall()
-    projects = {r[0]: {"project": r[0], "datasets": [], "tables": 0, "routines": 0, "models": 0}
+    projects: dict[str, dict] = {r[0]: {"project": r[0], "datasets": [], "tables": 0, "routines": 0, "models": 0}
                 for r in con.execute("SELECT project FROM projects ORDER BY project").fetchall()}
     for r in rows:
         project, dataset_id = r[0].rsplit(".", 1)

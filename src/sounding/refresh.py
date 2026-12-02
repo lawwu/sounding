@@ -12,6 +12,7 @@ import logging
 import os
 import time
 from pathlib import Path
+from typing import TypedDict, NotRequired
 from fnmatch import fnmatchcase
 from google.api_core.exceptions import TooManyRequests, ServiceUnavailable, InternalServerError, GatewayTimeout, DeadlineExceeded, RetryError
 import datetime as dt
@@ -112,6 +113,32 @@ class DatasetProgress(Quiet):
         self.job.progress.log(line)
 
 
+class Filters(TypedDict):
+    include_datasets: list[str]
+    exclude_datasets: list[str]
+    include_hidden: bool
+
+
+class RefreshState(TypedDict):
+    id: str
+    status: str
+    phase: str
+    started_at: str
+    finished_at: str | None
+    requested_datasets: list[str]
+    requested_projects: list[str]
+    include_preview_rows: bool
+    inventory_only: bool
+    filters: Filters
+    project_concurrency: int
+    excluded_datasets: list[str]
+    projects: list[dict]
+    datasets: list[dict]
+    warnings: list[str]
+    message: str | None
+    progress: NotRequired[dict[str, int]]
+
+
 class Job:
     def __init__(self, datasets=None, projects=None, progress=None, *, include_preview_rows=False, inventory_only=False, include_datasets=None,
                  exclude_datasets=None, include_hidden=False, project_concurrency=1, resume=False):
@@ -124,11 +151,11 @@ class Job:
         if inventory_only and include_preview_rows:
             raise SoundingError("Inventory mode cannot include preview rows.")
         integer(project_concurrency, "project_concurrency", 1, 4)
-        self.filters = {"include_datasets": [] if include_datasets is None else include_datasets, "exclude_datasets": [] if exclude_datasets is None else exclude_datasets, "include_hidden": include_hidden}
-        for key in ('include_datasets', 'exclude_datasets'):
-            if not isinstance(self.filters[key], list) or len(self.filters[key]) > 100:
+        self.filters: Filters = {"include_datasets": [] if include_datasets is None else include_datasets, "exclude_datasets": [] if exclude_datasets is None else exclude_datasets, "include_hidden": include_hidden}
+        for key, patterns in (("include_datasets", self.filters["include_datasets"]), ("exclude_datasets", self.filters["exclude_datasets"])):
+            if not isinstance(patterns, list) or len(patterns) > 100:
                 raise SoundingError(f"{key} must be a list of up to 100 patterns.")
-            for pattern in self.filters[key]:
+            for pattern in patterns:
                 text(pattern, key, 1300)
         self.inventory_only, self.project_concurrency, self.resume = inventory_only, project_concurrency, resume
         self.checkpoint = Path(str(catalog.CATALOG) + '.refresh.json')
@@ -138,7 +165,7 @@ class Job:
         self._started = False
         self.finished = threading.Event()
         self.checkpoint_saved = False
-        self.state = {"id": uuid.uuid4().hex, "status": "pending", "phase": "discovering",
+        self.state: RefreshState = {"id": uuid.uuid4().hex, "status": "pending", "phase": "discovering",
                       "started_at": dt.datetime.now(dt.UTC).isoformat(), "finished_at": None,
                       "requested_datasets": self.datasets, "requested_projects": self.projects,
                       "include_preview_rows": include_preview_rows, "inventory_only": inventory_only,
@@ -349,12 +376,12 @@ class Manager:
     def snapshot(self):
         with self.lock:
             local = self.job.snapshot() if self.job else None
-            if local and not self.job.finished.is_set():
+            if self.job and local and not self.job.finished.is_set():
                 return local
             def observed(state):
                 # Keep submission errors separate from the import that can actually
                 # be resumed. Rejected requests never published their own checkpoint.
-                if local and not self.job.checkpoint_saved and local.get('message'):
+                if self.job and local and not self.job.checkpoint_saved and local.get('message'):
                     state['submission_error'] = local['message']
                 return state
             checkpoint = Path(str(catalog.CATALOG) + '.refresh.json')
@@ -382,7 +409,7 @@ class Manager:
             # Atomic publication, not wall-clock ordering, identifies the latest
             # attempt. Prefer memory only for our own checkpoint (e.g. final save
             # failed); a clock adjustment cannot hide another process's import.
-            if (local and self.job.checkpoint_saved
+            if (self.job and local and self.job.checkpoint_saved
                     and (local['id'], local['started_at']) == (state['id'], state['started_at'])):
                 return local
             return observed(state)

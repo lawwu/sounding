@@ -58,7 +58,7 @@ def test_column_migration_preserves_every_historical_record_and_rolls_back(tmp_p
     with pytest.raises(RuntimeError):
         with catalog.connect(target): pass
     with duckdb.connect(str(target)) as con:
-        assert con.execute('SELECT version FROM catalog_meta').fetchone()[0] == 6
+        assert con.execute('SELECT version FROM catalog_meta').fetchone() == (6,)
         assert con.execute('SELECT * FROM columns ORDER BY snapshot_id,fqn,path').fetchall() == before
     monkeypatch.setattr(column_storage, 'migrate', original)
     with catalog.connect(target) as con:

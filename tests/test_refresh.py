@@ -267,6 +267,7 @@ def test_new_refresh_waits_for_terminal_checkpoint_publication(monkeypatch):
             manager.start(['p.other'])
     finally:
         release.set()
+        assert manager.job is not None
         assert manager.job.finished.wait(5)
     assert manager.snapshot()['status'] == 'complete'
 

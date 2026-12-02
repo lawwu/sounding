@@ -518,7 +518,7 @@ def test_column_cost_dry_runs_run_concurrently_in_column_order(seed, monkeypatch
     assert progress.total == progress.done == 4
 
 
-class Recorder:
+class Recorder(bq.Quiet):
     def __init__(self):
         self.total = self.done = 0
         self.lines, self.lock = [], threading.Lock()

@@ -67,6 +67,7 @@ def test_missing_table_is_protocol_error_over_stdio():
                 await session.initialize()
                 result=await session.call_tool("describe_table",{"table":"p.d.missing"})
                 assert result.is_error
+                assert result.content[0].type == "text"
                 assert "latest catalog" in result.content[0].text
                 result=await session.call_tool("search_catalog",{})
                 assert not result.is_error

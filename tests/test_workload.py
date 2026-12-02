@@ -207,8 +207,8 @@ def test_failed_report_schema_upgrade_rolls_back(tmp_path, monkeypatch):
         with catalog.connect(path):
             pass
     with duckdb.connect(str(path), read_only=True) as con:
-        assert con.execute("SELECT version FROM catalog_meta").fetchone()[0] == 3
-        assert con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name='workload_reports'").fetchone()[0] == 0
+        assert con.execute("SELECT version FROM catalog_meta").fetchone() == (3,)
+        assert con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name='workload_reports'").fetchone() == (0,)
 
 
 def test_job_inspection_uses_only_free_get_and_sql_is_opt_in(monkeypatch):
