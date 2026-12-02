@@ -154,7 +154,7 @@ def job_record(job, *, include_sql: bool = False) -> dict:
         "error_reason": (status.get("errorResult") or {}).get("reason"), "cache_hit": query.get("cacheHit"),
         "processed_bytes": _int(query.get("totalBytesProcessed")), "billed_bytes": _int(query.get("totalBytesBilled")),
         "slot_ms": _int(query.get("totalSlotMs", stats.get("totalSlotMs"))),
-        "referenced_tables": sorted({_ref(r) for r in (query.get("referencedTables") or []) + (query.get("referencedLogicalViews") or [])}),
+        "referenced_tables": sorted({ref for r in (query.get("referencedTables") or []) + (query.get("referencedLogicalViews") or []) if (ref := _ref(r)) is not None}),
         "destination_table": _ref(destination),
         # query results land in a hidden, expiring dataset unless the job named a destination
         "destination_temporary": destination["datasetId"].startswith("_") if destination else None,
@@ -181,8 +181,7 @@ def job_pages(project: str, since: dt.datetime, until: dt.datetime, *, client: b
     if until - since > dt.timedelta(days=JOB_HISTORY_DAYS):
         raise SoundingError(f"A window is at most {JOB_HISTORY_DAYS} days, the job history BigQuery keeps.")
     integer(page_size, "page_size", 1, 1000)
-    listing = dict(project=project, page_size=page_size, timeout=30)
-    for page in client.list_jobs(**listing, all_users=all_users, min_creation_time=since, max_creation_time=until).pages:
+    for page in client.list_jobs(project=project, page_size=page_size, timeout=30, all_users=all_users, min_creation_time=since, max_creation_time=until).pages:
         jobs, other = [], 0
         for job in page:
             if job.job_type != "query":
@@ -192,7 +191,7 @@ def job_pages(project: str, since: dt.datetime, until: dt.datetime, *, client: b
             jobs.append(record)
             if record["child_jobs"]:
                 # BigQuery rejects all_users together with a parent job; a script's children list without it
-                for children in client.list_jobs(**listing, parent_job=job.job_id).pages:
+                for children in client.list_jobs(project=project, page_size=page_size, timeout=30, parent_job=job.job_id).pages:
                     jobs.extend(job_record(child, include_sql=include_sql) for child in children if child.job_type == "query")
         yield {"jobs": jobs, "other_jobs": other, "unreachable": sorted((page._raw_page or {}).get("unreachable", [])),
                "receipt": free_api_receipt("jobs.list")}

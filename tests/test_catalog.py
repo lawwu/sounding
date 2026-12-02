@@ -102,7 +102,9 @@ def test_prices_preserve_unknowns_and_include_table_minimums(seed):
     assert catalog.usd(None) is None
     assert catalog.billing_range(0) is None
     assert catalog.billing_range(1) == {"min": catalog.usd(10 * 2**20), "max": catalog.usd(10 * 2**20)}
-    assert catalog.billing_range(1000 * 1024, 1000)["min"] == catalog.usd(1000 * 10 * 2**20)
+    estimate = catalog.billing_range(1000 * 1024, 1000)
+    assert estimate is not None
+    assert estimate["min"] == catalog.usd(1000 * 10 * 2**20)
     cost = catalog.billing_range(100 * 2**20, 2)
     assert cost == {"min": catalog.usd(100 * 2**20), "max": catalog.usd(110 * 2**20)}
     seed([table_row(type="VIEW", num_bytes=None)], [])
@@ -146,6 +148,7 @@ def test_other_process_waits_for_connection_and_then_succeeds(seed):
             "from sounding import catalog; print('ready',flush=True);\nwith catalog.connect() as c: print(catalog.stats(c)['tables'])"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
+            assert child.stdout is not None
             assert child.stdout.readline().strip() == "ready"
             with pytest.raises(subprocess.TimeoutExpired):
                 child.communicate(timeout=0.2)
@@ -238,4 +241,4 @@ def test_scoped_search_combines_exact_identity_text_and_pagination(seed):
         assert catalog.search(con, project='p2', dataset='p.d')['items'] == []
         assert catalog.search(con, project="p' OR 1=1 --")['items'] == []
         with pytest.raises(ValueError):
-            catalog.search(con, dataset=None)
+            catalog.search(con, dataset=None)  # ty: ignore[invalid-argument-type] -- exercise runtime validation

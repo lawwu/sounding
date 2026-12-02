@@ -41,13 +41,13 @@ for variant in ('original', 'integer_keys', 'shared_columns'):
                    "SELECT count(*) FROM columns WHERE contains(lower(path),'name')"]
         start=time.perf_counter()
         for _ in range(10):
-            counts=[con.execute(q).fetchone()[0] for q in queries]
+            counts=[con.execute(q).fetchall()[0][0] for q in queries]
         search=(time.perf_counter()-start)/20
-        results[variant]={'migration_seconds':elapsed, 'column_rows':con.execute('SELECT count(*) FROM columns').fetchone()[0],
+        results[variant]={'migration_seconds':elapsed, 'column_rows':con.execute('SELECT count(*) FROM columns').fetchall()[0][0],
                           'search_seconds':search, 'search_counts':counts}
         target=root/(variant+'-compacted.duckdb')
         con.execute('ATTACH ? AS compacted', [str(target)])
-        con.execute(f'COPY FROM DATABASE {con.execute("SELECT current_database()").fetchone()[0]} TO compacted')
+        con.execute(f'COPY FROM DATABASE {con.execute("SELECT current_database()").fetchall()[0][0]} TO compacted')
         con.execute('DETACH compacted')
     results[variant]['file_bytes']=path.stat().st_size
     results[variant]['compacted_bytes']=target.stat().st_size

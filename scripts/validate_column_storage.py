@@ -3,6 +3,7 @@ Takes a benchmark copy (not the user's catalog) and a NEW output directory.
 """
 import hashlib
 import importlib.util
+from typing import Any
 import json
 from pathlib import Path
 import shutil
@@ -18,8 +19,10 @@ root.mkdir(parents=True, exist_ok=False)
 old_file = root/'old_catalog.py'
 old_file.write_bytes(subprocess.check_output(['git','show','v0.7.0:src/sounding/catalog.py']))
 spec=importlib.util.spec_from_file_location('sounding._old_catalog',old_file)
-old=importlib.util.module_from_spec(spec); spec.loader.exec_module(old)
-results={}
+assert spec is not None and spec.loader is not None
+old: Any = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(old)
+results: dict[str, dict[str, float | str]] = {}
 for name,module in [('v0.7.0',old),('shared_columns',catalog)]:
     migrated=root/(name+'.duckdb'); shutil.copy2(source,migrated)
     module.CATALOG=migrated

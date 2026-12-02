@@ -81,7 +81,7 @@ def test_v5_migration_lossless_batched_and_repeatable(tmp_path, monkeypatch, cap
         assert con.execute('SELECT count(*) FROM schemas').fetchone()[0] == 3
     assert 'existing data and snapshots are unchanged' in capsys.readouterr().err
     with duckdb.connect(str(original),read_only=True) as con:
-        assert con.execute('SELECT version FROM catalog_meta').fetchone()[0] == 5
+        assert con.execute('SELECT version FROM catalog_meta').fetchone() == (5,)
         cur = con.execute('SELECT * FROM tables ORDER BY snapshot_id, fqn')
         names = [d[0] for d in cur.description]
         originals = [dict(zip(names, row)) for row in cur.fetchall()]
@@ -112,5 +112,5 @@ def test_failed_schema_migration_rolls_back(tmp_path, monkeypatch):
         with catalog.connect(path):
             pass
     with duckdb.connect(str(path)) as con:
-        assert con.execute('SELECT version FROM catalog_meta').fetchone()[0] == 5
+        assert con.execute('SELECT version FROM catalog_meta').fetchone() == (5,)
         assert outputs(con) == before

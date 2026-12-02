@@ -28,10 +28,5 @@ dev = [
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
-[tool.ty]
-# Diagnostics that existed when ty was adopted; only new ones fail the check.
-# Shrink it with `uv run ty check --update-baseline` after fixing old ones.
-baseline = "ty-baseline.json"
-
 [tool.ty.environment]
 python-platform = "linux"

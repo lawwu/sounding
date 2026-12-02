@@ -53,7 +53,7 @@ def project_datasets(project: str, *, include_hidden=False) -> dict:
     c = client()
     datasets, unreachable = [], set()
     try:
-        for page in c.list_datasets(project=project, page_size=1000, timeout=30, **({"include_all": True} if include_hidden else {})).pages:
+        for page in c.list_datasets(project=project, page_size=1000, timeout=30, include_all=include_hidden).pages:
             unreachable.update((page._raw_page or {}).get("unreachable", []))
             datasets.extend(f"{d.project}.{d.dataset_id}" for d in page)
     finally:
@@ -206,11 +206,12 @@ def harvest(datasets: list[str], progress: Quiet | None = None, *, include_previ
                 routines, routines_status = [], "denied"
             model_rows, models_status, models_message = [], "harvested", None
             try:
-                listed_models = list(c.list_models(ds, page_size=1000, timeout=30, retry=None))
+                # BigQuery disables retries when retry=None; its model method annotations omit None.
+                listed_models = list(c.list_models(ds, page_size=1000, timeout=30, retry=None))  # ty: ignore[invalid-argument-type]
                 progress.add(len(listed_models))
                 def get_model(model):
                     try:
-                        return model_record(c.get_model(model.reference, timeout=30, retry=None).to_api_repr(), ds)
+                        return model_record(c.get_model(model.reference, timeout=30, retry=None).to_api_repr(), ds)  # ty: ignore[invalid-argument-type]
                     except OPTIONAL_ERRORS as error:
                         return model_record(model.to_api_repr(), ds, *metadata_failure(error))
                     finally:
@@ -401,7 +402,7 @@ def combine_receipts(receipts: list[dict]) -> dict:
     billed = [r.get("billed_bytes") for r in receipts]
     return {"call": "jobs.insert (dry run)", "calls": len(receipts),
             "dry_run_confirmed": all(r.get("dry_run_confirmed") is True for r in receipts),
-            "billed_bytes": None if None in billed else sum(billed),
+            "billed_bytes": None if None in billed else sum(value for value in billed if value is not None),
             "jobs_created": sum(1 for r in receipts if r.get("job_id")),
             "free": all(r.get("free") is True for r in receipts),
             "source": "BigQuery's response to each dry run"}
@@ -611,7 +612,7 @@ def cost_report(hours: int = 24) -> dict:
     finally:
         c.close()
     truncated = len(jobs) > COST_REPORT_MAX_JOBS
-    rows = []
+    rows: list[dict] = []
     for job in jobs[:COST_REPORT_MAX_JOBS]:
         stats = job._properties.get("statistics", {})
         query = stats.get("query", {})
@@ -628,7 +629,7 @@ def cost_report(hours: int = 24) -> dict:
                      "cache_hit": query.get("cacheHit"), "slot_ms": _int(stats.get("totalSlotMs")),
                      "usd_on_demand": None if billed is None else catalog.usd(int(billed))})
     query_rows = [r for r in rows if r["type"] == "query" and not r["parent_job_id"]]
-    groups = {}
+    groups: dict[str, dict] = {}
     for row in query_rows:
         key = row["query_key"] or "job:" + row["job_id"]
         group = groups.setdefault(key, {"key": key, "executions": 0, "known_billed_bytes": 0, "known_slot_ms": 0,
@@ -805,6 +806,7 @@ def query_opportunities(location: str, *, project: str | None = None, hours: int
         return result
     # Create a fresh config; do not mutate the one sent to the dry run.
     execution_config = bigquery.QueryJobConfig.from_api_repr(config.to_api_repr())
+    assert isinstance(execution_config, bigquery.QueryJobConfig)
     execution_config.dry_run = False
     execution_config.job_timeout_ms = 60_000  # best effort, not a hard slot budget
     job = c.query(sql, job_config=execution_config, location=location, job_retry=None)

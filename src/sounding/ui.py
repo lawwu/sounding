@@ -31,6 +31,11 @@ class Server(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    @property
+    def sounding_server(self) -> Server:
+        assert isinstance(self.server, Server)
+        return self.server
+
     def setup(self):
         super().setup()
         self.connection.settimeout(15)
@@ -52,7 +57,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _authorize(self) -> bool:
         hosts = self.headers.get_all("Host", [])
-        allowed = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
+        allowed = {f"127.0.0.1:{self.sounding_server.server_port}", f"localhost:{self.sounding_server.server_port}"}
         if len(hosts) != 1 or hosts[0].lower() not in allowed:
             self._json({"error": "Invalid Host."}, 403)
             return False
@@ -67,7 +72,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if u.path.startswith("/api/"):
             token = self.headers.get("X-Sounding-Token", "")
-            if not token.isascii() or not secrets.compare_digest(token, self.server.api_token):
+            if not token.isascii() or not secrets.compare_digest(token, self.sounding_server.api_token):
                 self._json({"error": "Invalid API token. Reload the Sounding page."}, 403)
                 return False
         if self.command == "POST" and origin is None:
@@ -89,7 +94,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/":
                 page = files("sounding").joinpath("ui.html").read_text()
-                return self._send(page.replace("__SOUNDING_TOKEN__", self.server.api_token).encode(), "text/html; charset=utf-8")
+                return self._send(page.replace("__SOUNDING_TOKEN__", self.sounding_server.api_token).encode(), "text/html; charset=utf-8")
             if u.path == "/ui.js":
                 return self._send(files("sounding").joinpath("ui.js").read_bytes(), "text/javascript; charset=utf-8")
             if u.path == "/api/stats":
@@ -103,7 +108,7 @@ class Handler(BaseHTTPRequestHandler):
                     result = catalog.browse(con)
                 return self._json(result)
             if u.path == "/api/refresh":
-                return self._json(self.server.refresh.snapshot())
+                return self._json(self.sounding_server.refresh.snapshot())
             if u.path == "/api/dataset":
                 with catalog.connect() as con:
                     result = catalog.describe_dataset(con, q.get("dataset", ""))
@@ -158,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             if path == "/api/refresh":
                 options = {k: body[k] for k in ("inventory_only", "include_preview_rows", "include_datasets", "exclude_datasets", "include_hidden", "project_concurrency", "resume") if k in body}
-                return self._json(self.server.refresh.start(body.get("datasets"), body.get("projects"), **options), 202)
+                return self._json(self.sounding_server.refresh.start(body.get("datasets"), body.get("projects"), **options), 202)
             if path == "/api/load-metadata":
                 return self._json(bq.load_table_metadata(body.get("fqn", "")))
             if path == "/api/table-queries":
@@ -189,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self._json({"error": "Cross-origin API access is not supported."}, 405)
 
-    def log_message(self, *args) -> None:
+    def log_message(self, format, *args) -> None:
         pass
 
 
