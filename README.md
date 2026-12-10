@@ -63,6 +63,7 @@ export SOUNDING_JOB_PROJECT=<your-project>    # optional; dry runs are attribute
 uv run sounding harvest bigquery-public-data.thelook_ecommerce bigquery-public-data.noaa_gsod
 uv run sounding show order                    # search the catalog
 uv run sounding describe bigquery-public-data.thelook_ecommerce.orders
+uv run sounding export thelook > tables.jsonl # every matching table, one line of JSON each
 uv run sounding column-costs bigquery-public-data.thelook_ecommerce.order_items
 uv run sounding estimate 'SELECT * FROM `bigquery-public-data.stackoverflow.posts_questions`'
 uv run sounding preview bigquery-public-data.thelook_ecommerce.orders
@@ -94,6 +95,30 @@ network calls, so UI and MCP reads can continue during those calls. Operations m
 wait up to 10 seconds for another local operation, then return a retryable error.
 Keep the catalog on a local filesystem; external DuckDB programs do not participate
 in this coordination and must close their connections before Sounding opens it.
+
+### Export for other programs
+
+`sounding export [q] [--project P] [--dataset D]` prints every table of the latest snapshots
+as JSON Lines, one table per line, so another program can read a harvest without opening the
+catalog file. It makes no BigQuery call.
+
+```bash
+uv run sounding export > tables.jsonl                      # everything harvested
+uv run sounding export hr.pay_lines                        # tables whose project.dataset.table contains this
+uv run sounding export --project my-project --dataset my-project.analytics
+```
+
+- Each line is the table as `sounding describe` reports it: name, type, rows, bytes, created
+  and modified times, partitioning, storage, keys, notes, and its columns with their types,
+  dotted paths and scan bytes.
+- `harvested_at` is when the snapshot was read from BigQuery, so a reader can tell how old
+  the numbers are. `sounding describe` reports it too.
+- Sample rows and recommendations are left out. Sample rows are data, not metadata; read
+  them with `sounding describe` or `sounding preview`.
+- `q` matches the table's full name only, as a literal substring. Unlike `sounding show`,
+  the result is not paged: every match is printed, in name order.
+- The count of tables goes to stderr, so stdout is only the tables.
+- A number BigQuery did not report is `null`, never 0.
 
 ### Cost receipts
 

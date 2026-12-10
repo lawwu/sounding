@@ -75,6 +75,10 @@ def _main() -> None:
     show.add_argument("--project", default="")
     show.add_argument("--dataset", default="")
     sub.add_parser("describe", help="one table from the catalog").add_argument("table")
+    export = sub.add_parser("export", help="every matching catalog table as JSON Lines, one table per line, for other programs")
+    export.add_argument("q", nargs="?", default="", help="keep tables whose project.dataset.table contains this (default: all)")
+    export.add_argument("--project", default="")
+    export.add_argument("--dataset", default="")
     sub.add_parser("dataset", help="one dataset and its routines from the catalog").add_argument("dataset")
     sub.add_parser("model", help="one saved BigQuery model's metadata").add_argument("model")
     sub.add_parser("recommendations", help="cached project recommendations and insights").add_argument("project")
@@ -167,6 +171,15 @@ def _main() -> None:
         with catalog.connect() as con:
             result = catalog.describe(con, a.table)
         print(json.dumps(result, indent=2))
+    elif a.cmd == "export":
+        with catalog.connect() as con:
+            names = catalog.export_names(con, a.q, project=a.project, dataset=a.dataset)
+        for start in range(0, len(names), catalog.EXPORT_PAGE):
+            with catalog.connect() as con:
+                tables = catalog.export_tables(con, names[start:start + catalog.EXPORT_PAGE])
+            for table in tables:
+                print(json.dumps(table, separators=(",", ":")))
+        print(f"{len(names)} table{'' if len(names) == 1 else 's'}", file=sys.stderr)
     elif a.cmd == "dataset":
         with catalog.connect() as con:
             print(json.dumps(catalog.describe_dataset(con, a.dataset), indent=2))
