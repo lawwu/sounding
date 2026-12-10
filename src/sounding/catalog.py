@@ -589,6 +589,43 @@ def _notes(t: dict, columns: list[dict]) -> list[str]:
 
 
 def describe(con, fqn: str) -> dict:
+    out = _describe(con, fqn)
+    out["recommendations"] = recommendations(con, out["dataset"].rsplit(".", 1)[0], table=fqn)
+    out["source"] = "catalog (tables.get, free)"
+    return out
+
+
+EXPORT_DROP = {"preview_rows", "preview_status", "preview_message", "preview_sampled_at"}  # sample rows are data, not metadata
+EXPORT_PAGE = 200  # tables read per catalog lock, so a long export does not hold other local operations off
+
+
+def export_names(con, q: str = "", *, project: str = "", dataset: str = "") -> list[str]:
+    """Every table of the latest snapshots whose name contains `q`, in name order: all of them, not a page."""
+    q = text(q, "q", empty=True).strip()
+    text(project, "project", empty=True)
+    text(dataset, "dataset", empty=True)
+    return [r[0] for r in con.execute(LATEST + """
+        SELECT fqn FROM current_tables t
+        WHERE ($q = '' OR contains(lower(t.fqn), lower($q)))
+          AND ($project = '' OR regexp_replace(t.dataset, '[.][^.]+$', '') = $project)
+          AND ($dataset = '' OR t.dataset = $dataset)
+        ORDER BY fqn""", {"q": q, "project": project, "dataset": dataset}).fetchall()]
+
+
+def export_tables(con, names: list[str]) -> list[dict]:
+    """These tables as `describe` reports them, without sample rows and recommendations. One that is no longer in
+    the latest snapshot is left out."""
+    out = []
+    for fqn in names:
+        try:
+            table = _describe(con, fqn)
+        except MissingTable:
+            continue
+        out.append({k: v for k, v in table.items() if k not in EXPORT_DROP} | {"source": "catalog (tables.get, free)"})
+    return out
+
+
+def _describe(con, fqn: str) -> dict:
     text(fqn, "table")
     cur = con.execute(LATEST + " SELECT * FROM current_tables WHERE fqn = ?", [fqn])
     row = cur.fetchone()
@@ -633,8 +670,8 @@ def describe(con, fqn: str) -> dict:
         column["metadata"] = schema_fields.get(path)  # None for snapshots predating full schema retention.
     out["full_scan_usd"] = full_scan_usd(out["type"], out["num_bytes"])
     out["notes"] = _notes(out, out["columns"])
-    out["recommendations"] = recommendations(con, out["dataset"].rsplit(".", 1)[0], table=fqn)
-    out["source"] = "catalog (tables.get, free)"
+    taken = con.execute("SELECT taken_at FROM snapshots WHERE snapshot_id = ?", [out["snapshot_id"]]).fetchone()
+    out["harvested_at"] = _iso(taken[0]) if taken else None  # when the numbers were read from BigQuery
     return out
 
 

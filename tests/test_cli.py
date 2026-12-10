@@ -157,3 +157,33 @@ def test_inventory_filters_and_resume_cli(monkeypatch, capsys):
     job=seen[0]
     assert job.inventory_only and job.resume and job.project_concurrency == 2
     assert job.filters == {'include_datasets':['prod*'],'exclude_datasets':['*_scratch'],'include_hidden':True}
+
+
+def test_export_prints_every_matching_table_as_one_line_of_json(seed, monkeypatch, capsys):
+    from sounding import catalog
+    from conftest import column_row
+    monkeypatch.setattr(catalog, "EXPORT_PAGE", 2)  # more than one page, so paging is exercised
+    seed([table_row(), table_row("p.d.orders_2", num_rows=None), table_row("p.d.v", type="VIEW", num_rows=None, num_bytes=None)],
+         [column_row(), column_row("amount"), column_row("id", "p.d.orders_2")])
+    seed([table_row("p.other.t", preview_rows=[{"id": "secret"}], preview_status="ok")], [column_row(fqn="p.other.t")], dataset="p.other")
+
+    code, out = run(monkeypatch, capsys, "export")
+    tables = [json.loads(line) for line in out.out.splitlines()]
+    assert code == 0 and out.err.strip() == "4 tables"
+    assert [t["fqn"] for t in tables] == ["p.d.orders_2", "p.d.t", "p.d.v", "p.other.t"]  # all of them, by name, not a page of 50
+    first = next(t for t in tables if t["fqn"] == "p.d.t")
+    assert (first["num_rows"], first["num_bytes"], [c["path"] for c in first["columns"]]) == (10, 2**40, ["id", "amount"])
+    assert first["harvested_at"].endswith("+00:00") and first["source"] == "catalog (tables.get, free)"
+    assert tables[0]["num_rows"] is None  # unknown stays unknown
+    assert not any(key.startswith("preview") or key == "recommendations" for t in tables for key in t)  # sample rows are data, and stay home
+
+    code, out = run(monkeypatch, capsys, "export", "orders", "--dataset", "p.d")
+    assert code == 0 and [json.loads(line)["fqn"] for line in out.out.splitlines()] == ["p.d.orders_2"]
+    code, out = run(monkeypatch, capsys, "export", "--project", "nowhere")
+    assert code == 0 and out.out == "" and out.err.strip() == "0 tables"
+
+
+def test_describe_says_when_the_table_was_harvested(seed, monkeypatch, capsys):
+    seed()
+    code, out = run(monkeypatch, capsys, "describe", "p.d.t")
+    assert code == 0 and json.loads(out.out)["harvested_at"].endswith("+00:00")
