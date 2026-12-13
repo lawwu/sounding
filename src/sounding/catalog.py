@@ -175,11 +175,6 @@ MODEL_SCHEMA = pa.schema([
 ])
 
 
-# Paths already checked (or created) at SCHEMA_VERSION in this process, so each request
-# doesn't pay for a second DuckDB open just to re-read the version.
-_VERIFIED: set[Path] = set()
-
-
 def _version(con) -> int | None:
     """The catalog's schema version; None for a pre-versioning (schema 1) catalog."""
     exists = con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'catalog_meta'").fetchone()[0]
@@ -304,9 +299,16 @@ def connect(path: Path | str | None = None, *, write: bool = False):
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with FileLock(str(path) + ".lock", timeout=LOCK_TIMEOUT):
-            if path.exists() and path not in _VERIFIED:
+            # Another process can upgrade or replace this file between requests.
+            # Probe read-only even for writes so a newer catalog is never opened
+            # for modification. Reuse the probe for ordinary reads.
+            if path.exists():
                 with _open(path, write=False) as probe:
                     version = _version(probe)
+                    if version == SCHEMA_VERSION and not write:
+                        probe.execute("SET TimeZone = 'UTC'")
+                        yield probe
+                        return
                 if version is not None and version > SCHEMA_VERSION:
                     raise CatalogVersionError(
                         f"This catalog uses schema {version}, newer than this Sounding supports "
@@ -323,13 +325,9 @@ def connect(path: Path | str | None = None, *, write: bool = False):
                         initial.execute(MIGRATIONS[step])
                         if step == 6:
                             column_storage.migrate(initial)
-            _VERIFIED.add(path)
-            con = _open(path, write)
-            try:
+            with _open(path, write) as con:
                 con.execute("SET TimeZone = 'UTC'")
                 yield con
-            finally:
-                con.close()
     except Timeout as error:
         raise CatalogBusy("Catalog is busy. Retry after the current local operation finishes.") from error
 

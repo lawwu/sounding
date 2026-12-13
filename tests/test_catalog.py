@@ -140,6 +140,26 @@ def test_newer_catalog_is_refused_untouched(tmp_path):
     assert path.read_bytes() == before and list(tmp_path.glob("future.v*")) == []
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_long_lived_process_rechecks_schema_on_read_and_write(seed, tmp_path, replace):
+    seed()
+    path = catalog.CATALOG
+    if replace:
+        replacement = tmp_path / "updated.duckdb"
+        with catalog.connect(replacement):
+            pass
+        replacement.replace(path)
+    with duckdb.connect(str(path)) as con:
+        con.execute("UPDATE catalog_meta SET version = ?", [catalog.SCHEMA_VERSION + 1])
+    before = path.read_bytes()
+    with pytest.raises(CatalogVersionError, match="newer"):
+        with catalog.connect():
+            pytest.fail("future catalog was exposed")
+    with pytest.raises(CatalogVersionError, match="newer"):
+        seed()
+    assert path.read_bytes() == before
+
+
 def test_other_process_waits_for_connection_and_then_succeeds(seed):
     seed()
     env = dict(os.environ, SOUNDING_CATALOG=str(catalog.CATALOG))
