@@ -262,6 +262,37 @@ def test_conversion_failure_keeps_paid_receipt(monkeypatch):
         assert catalog.workload_report(con) == report
 
 
+def test_client_cleanup_failure_cannot_discard_paid_receipt(monkeypatch):
+    c, _, _ = monitor_client(monkeypatch)
+    c.close.side_effect = OSError("private transport details")
+    report = bq.query_opportunities("EU", allow_billed=True)
+    assert report["status"] == "complete" and report["receipt"]["job_id"] == "scan"
+    assert "private" not in str(report) and any("close cleanly" in line for line in report["warnings"])
+    c.close.assert_called_once()
+    assert c.query.call_count == 2
+    with catalog.connect() as con:
+        assert catalog.workload_report(con) == report
+
+
+def test_malformed_statistic_does_not_discard_other_evidence(monkeypatch):
+    c, _, paid = monitor_client(monkeypatch)
+    paid._properties["statistics"]["query"]["totalBytesBilled"] = "private"
+    report = bq.query_opportunities("EU", allow_billed=True)
+    receipt = report["receipt"]
+    assert receipt["job_id"] == "scan" and receipt["billed_bytes"] is None and receipt["slot_ms"] == 2000
+    assert "private" not in str(report) and any("unreadable" in line for line in report["warnings"])
+    assert c.query.call_count == 2
+
+
+def test_malformed_preview_never_requests_execution(monkeypatch):
+    c, preview, _ = monitor_client(monkeypatch)
+    preview._properties["statistics"]["query"]["totalBytesBilled"] = "private"
+    result = bq.query_opportunities("EU", allow_billed=True)
+    assert result["status"] == "failed" and result["receipt"] is None
+    assert "private" not in str(result) and c.query.call_count == 1
+    c.close.assert_called_once()
+
+
 def test_failed_preview_never_submits_or_loses_cli_json(monkeypatch):
     c, _, _ = monitor_client(monkeypatch)
     c.query.side_effect = BadRequest("private")

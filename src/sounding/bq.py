@@ -845,6 +845,25 @@ def table_queries(table: str, days: int = 30, *, project: str | None = None,
             "warnings": warnings, "receipt": free_api_receipt("jobs.list")}
 
 
+@contextmanager
+def _scan_client(warnings):
+    c = client()
+    try:
+        yield c
+    finally:
+        try:
+            c.close()
+        except (Exception, KeyboardInterrupt):
+            # A transport cleanup error cannot invalidate a job or its receipt.
+            warnings.append("The BigQuery client could not close cleanly. Keep the receipt for this attempt.")
+
+
+def _scan_error(error):
+    if isinstance(error, KeyboardInterrupt):
+        return "Scan interrupted. This does not cancel a submitted job."
+    return public_error(error)[0]
+
+
 def query_opportunities(location: str, *, project: str | None = None, hours: int = 168,
                         scope: str = "user", rank_by: str = "billed_bytes", limit: int = 20,
                         max_bytes_billed: int = workload.DEFAULT_MAX_BYTES,
@@ -863,7 +882,8 @@ def query_opportunities(location: str, *, project: str | None = None, hours: int
     if allow_billed:
         with catalog.connect():
             pass
-    with closing(client()) as c:
+    warnings = []
+    with _scan_client(warnings) as c:
         project = workload.identifier(project if project is not None else c.project, "project")
         until = dt.datetime.now(dt.UTC)
         since = until - dt.timedelta(hours=hours)
@@ -878,23 +898,24 @@ def query_opportunities(location: str, *, project: str | None = None, hours: int
             labels={"sounding_action": "query_opportunities"})
         try:
             preview = c.query(sql, job_config=config, location=location, job_retry=None)
+            receipt = dry_run_receipt(preview)
+            reported = preview.total_bytes_processed
+            accuracy = _accuracy(preview._properties.get("statistics", {}).get("query", {}))
         except Exception as error:
+            warnings.append("The dry-run preview failed. No execution was requested.")
             return {"status": "failed", "project": project, "job_project": c.project, "location": location,
                     "scope": scope, "since": since.isoformat(), "until": until.isoformat(),
                     "max_bytes_billed": max_bytes_billed, "receipt": None, "error": public_error(error)[0],
-                    "warnings": ["The dry-run preview failed. No execution was requested."]}
-        receipt = dry_run_receipt(preview)
-        reported = preview.total_bytes_processed
-        accuracy = _accuracy(preview._properties.get("statistics", {}).get("query", {}))
+                    "warnings": warnings}
         estimated = reported if reported and reported > 0 and accuracy in ("PRECISE", "UPPER_BOUND") else None
-        warnings = [
+        warnings.extend([
             "INFORMATION_SCHEMA scans are uncached and may be billed (10 MB minimum on demand).",
             "The byte cap limits on-demand scan charges; it is not a capacity/slot spending cap.",
             "Candidates are successful, non-cached query jobs created in this window and location; script parents and Sounding scans are excluded.",
             "Rankings use known totals, which can be incomplete. High usage and repeated queries are leads, not proof of waste or guaranteed savings.",
             "Normalized hashes group query templates, not identical results; they may change with underlying schemas or views.",
             "Dollar figures are US on-demand scan equivalents, not invoices; external services and model-training charges are not estimated.",
-        ]
+        ])
         if estimated is None:
             warnings.append("The dry-run estimate is unknown; zero or missing bytes do not mean execution is free. The execution byte cap still applies.")
         if not receipt["free"]:
@@ -920,9 +941,9 @@ def query_opportunities(location: str, *, project: str | None = None, hours: int
         _execute_scan(c, config, result)
     try:
         return catalog.save_workload_report(result)
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         # A local write failure must not discard a paid result and encourage another scan.
-        logging.exception("Could not save completed workload report")
+        logging.warning("Could not confirm that the workload report was saved")
         result.update(report_id=None, saved_at=None)
         warnings.append("The scan report could not be saved locally. Keep this result and inspect the job before retrying.")
         return result
@@ -945,8 +966,8 @@ def _execute_scan(c, config, report):
     try:
         job = c.query(report["sql"], job_config=execution, location=report["location"],
                       job_id=requested_id, job_retry=None, retry=None)
-    except Exception as error:
-        report["error"] = public_error(error)[0]
+    except (Exception, KeyboardInterrupt) as error:
+        report["error"] = _scan_error(error)
         if isinstance(error, (BadRequest, Forbidden, NotFound, TooManyRequests)):
             receipt.update(submission="rejected", source="BigQuery rejected the submission.")
             report["warnings"].append("The metadata job was rejected. No replacement was submitted.")
@@ -956,9 +977,10 @@ def _execute_scan(c, config, report):
                                       "and location before retrying. The scan may have run.")
         return
 
-    receipt.update(submission="submitted", job_id=job.job_id or requested_id, job_project=job.project or c.project,
-                   location=job.location or report["location"], source="BigQuery job statistics.")
+    receipt.update(submission="submitted", job_id=requested_id, source="BigQuery job statistics.")
     try:
+        receipt.update(job_id=job.job_id or requested_id, job_project=job.project or c.project,
+                       location=job.location or report["location"])
         rows = [_json_value(row) for row in job.result()]
         opportunities = [workload.opportunity(row) for row in rows]
         count = rows[0]["total_candidates"] if rows else 0
@@ -967,21 +989,27 @@ def _execute_scan(c, config, report):
         if not rows:
             report["warnings"].append("No candidates in this scope. Check location, identity, window and thresholds. "
                                       "This does not establish zero project usage.")
-    except Exception as error:
-        report["error"] = public_error(error)[0]
+    except (Exception, KeyboardInterrupt) as error:
+        report["error"] = _scan_error(error)
         report["warnings"].append("The scan did not return a complete result. Inspect the job ID for status and "
                                   "billing. No replacement job was submitted.")
 
     # result() can populate final statistics even when reading or converting rows failed.
     stats = job._properties.get("statistics") or {}
+    if not isinstance(stats, dict):
+        stats = {}
+        report["warnings"].append("BigQuery returned unreadable job statistics.")
     query = stats.get("query") or {}
-    receipt["state"] = job.state
+    try:
+        receipt["state"] = job.state
+    except (AttributeError, TypeError):
+        report["warnings"].append("BigQuery returned an unreadable job state.")
     for key, read in (("billed_bytes", lambda: _int(query.get("totalBytesBilled"))),
                       ("processed_bytes", lambda: _int(query.get("totalBytesProcessed"))),
                       ("slot_ms", lambda: slot_ms(stats))):
         try:
             receipt[key] = read()
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, AttributeError, OverflowError):
             report["warnings"].append(f"BigQuery returned an unreadable {key} statistic.")
     receipt["usd_on_demand_equivalent"] = catalog.usd(receipt["billed_bytes"])
 

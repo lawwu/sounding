@@ -234,6 +234,8 @@ For attempted execution, `receipt.submission` distinguishes `submitted`,
 submission. If the response is lost, look up that ID with `inspect-job` using the
 receipt's job project and location before retrying. A confirmed job retains its
 `job_id` and available statistics even if reading or converting results fails.
+Ctrl-C during submission or result retrieval returns the available receipt.
+Interrupting Sounding does not cancel a job that BigQuery has accepted.
 Failed attempts can appear in saved reports alongside successful scans. Check
 `status` before using the results. A failed preview submits no execution.
 

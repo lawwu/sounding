@@ -38,7 +38,8 @@ free dry run or its reported bytes exceed the chosen cap. An unknown byte estima
 is not a zero-cost claim; execution still requires explicit opt-in and BigQuery's
 byte cap. The cap bounds on-demand scan bytes, not capacity/slot charges. After a
 query is submitted, its job identity and available billing evidence must survive a
-result-read, conversion or local-save failure. A lost submission response retains
+result-read, conversion, client cleanup or local-save failure. A lost submission
+response or interrupted submission retains
 the client-generated job ID and reports uncertain submission. A definite rejection
 retains the free preview receipt. No path submits a replacement automatically. See [cost receipts](../README.md#cost-receipts)
 and [workload scans](../README.md#find-queries-worth-optimizing).

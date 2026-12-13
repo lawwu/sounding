@@ -218,6 +218,30 @@ def test_scan_rejection_returns_failure_json_and_preview_receipt(monkeypatch, ca
     assert "private denial" not in out.out and c.query.call_count == 2
 
 
+@pytest.mark.parametrize("during", ["submission", "result"])
+def test_interrupted_scan_returns_json_and_saves_job_identity(monkeypatch, capsys, during):
+    from test_workload import monitor_client
+    from sounding import catalog
+    c, preview, paid = monitor_client(monkeypatch)
+    if during == "submission":
+        c.query.side_effect = [preview, KeyboardInterrupt()]
+    else:
+        paid.result.side_effect = KeyboardInterrupt()
+    code, out = run(monkeypatch, capsys, "query-opportunities", "--location", "EU", "--allow-billed")
+    assert code == 2 and c.query.call_count == 2
+    report = json.loads(out.out)
+    assert report["status"] == "failed" and "interrupted" in report["error"]
+    receipt = report["receipt"]
+    assert receipt["requested_job_id"] == c.query.call_args.kwargs["job_id"]
+    if during == "submission":
+        assert receipt["submission"] == "unknown" and receipt["job_id"] is None
+    else:
+        assert receipt["submission"] == "submitted" and receipt["job_id"] == "scan"
+        assert receipt["billed_bytes"] == 10 * 1024**2
+    with catalog.connect() as con:
+        assert catalog.workload_report(con) == report
+
+
 def test_qualified_include_hidden_remains_tracked_and_resumable(monkeypatch, capsys):
     def harvest(datasets, progress):
         assert datasets == ["p._hidden"]
