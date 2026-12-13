@@ -534,3 +534,32 @@ test('a failed saved scan shows its receipt and errors, and late responses stay 
   assert.doesNotMatch(html, /<script>|late/);
   assert.equal(h.pending.filter(p => p.options.method === 'POST').length, 0);
 });
+
+test('required partitions get editable examples matched to their types', () => {
+  const h = harness();
+  const base = {...table('p.d.t'), require_partition_filter:true};
+  for (const type of ['DATE','TIMESTAMP','DATETIME']) {
+    h.context.t = {...base, partitioning:'DAY:when', columns:[{path:'when',type}]};
+    const example = h.run('exampleQuery(t)');
+    assert.ok(example.sql.includes('WHERE `when`') && example.sql.includes(type + '_SUB('));
+  }
+  h.context.t = {...base, partitioning:'DAY:_PARTITIONTIME'};
+  assert.match(h.run('exampleQuery(t).sql'), /WHERE _PARTITIONTIME >= TIMESTAMP_SUB/);
+  h.context.t = {...base, partition:{kind:'RANGE',field:'group',range:{
+    start:'9007199254740993', end:'9007199254740999', interval:'2'}}};
+  assert.match(h.run('exampleQuery(t).sql'), /WHERE `group` >= 9007199254740993 AND `group` < 9007199254740995/);
+  h.context.t.partition.range.interval = '0';
+  assert.match(h.run('exampleQuery(t).sql'), /IS NOT NULL/);
+  h.context.t = {...table('p.d.x`y')};
+  assert.equal(h.run('exampleQuery(t).sql'), 'SELECT *\nFROM `p.d.x\\`y`\nLIMIT 10');
+});
+
+test('saved definitions and materialized view status are escaped', () => {
+  const h = harness();
+  h.context.view = {view_sql:'SELECT "</pre><img>"',materialized_view:{status:{message:'<script>'}}};
+  const html = h.run('viewSection(view)');
+  assert.match(html, /Copy SQL/);
+  assert.match(html, /&lt;img&gt;/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /<img>|<script>/);
+});

@@ -32,6 +32,7 @@ function receiptHtml(r) {
 }
 
 let current = null, seq = 0, viewSeq = 0, renderSeq = 0, estimateSeq = 0;
+let tableRequest = 0;
 let nextOffset = null, displayed = 0;
 let hierarchy = [], scopeProject = "", scopeDataset = "", browseSeq = 0, statsSeq = 0;
 let detailKind = "overview";
@@ -42,6 +43,7 @@ const refreshFlow = {submission: "idle", polling: "idle", generation: 0, timer: 
 let selectedProjects = new Set(), selectedDatasets = new Set();
 
 function setPage(page) {
+  rememberEditor();
   appPage = page;
   $("main").classList.toggle("workspace", page !== "catalog");
   $("#results").hidden = page !== "catalog";
@@ -543,7 +545,77 @@ function columnMetadata(metadata) {
   return Object.entries(metadata).map(([key, value]) => `<div><span class="hint">${esc(labels[key] || key)}:</span> ${esc(typeof value === "object" ? JSON.stringify(value) : value)}</div>`).join("");
 }
 
+// Drafts live in this tab only. Never send them to history, storage or the catalog.
+const drafts = new Map();
+const queryFields = ["query-days", "query-project", "query-scope", "query-rank"];
+
+function rememberEditor() {
+  const sql = $("#sql"), table = sql?.dataset.table;
+  if (!table) return;
+  const filters = Object.fromEntries(queryFields.map(id => [id, $("#" + id).value]));
+  const draft = {sql:sql.value === sql.defaultValue ? null : sql.value, filters,
+    start:sql.selectionStart, end:sql.selectionEnd, direction:sql.selectionDirection, scroll:sql.scrollTop,
+    focus:document.activeElement?.id, top:$("#detail").scrollTop};
+  drafts.set(table, draft);
+  return draft;
+}
+
+function restoreEditor(table, same) {
+  const draft = drafts.get(table);
+  if (!draft) return;
+  const sql = $("#sql");
+  if (draft.sql != null) sql.value = draft.sql;
+  for (const id of queryFields) $("#" + id).value = draft.filters[id];
+  if (same && (draft.focus === "sql" || queryFields.includes(draft.focus))) {
+    $("#" + draft.focus).focus({preventScroll:true});
+  }
+  sql.setSelectionRange(draft.start, draft.end, draft.direction);
+  sql.scrollTop = draft.scroll;
+  if (same) $("#detail").scrollTop = draft.top;
+}
+
+const quoted = name => "`" + name.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
+
+function exampleQuery(t) {
+  const base = `SELECT *\nFROM ${quoted(t.fqn)}`;
+  if (!t.require_partition_filter) return {sql:base + "\nLIMIT 10"};
+  const [kind, stored] = (t.partitioning || "").split(":");
+  const field = t.partition?.field || stored || (t.partition?.ingestion_time ? "_PARTITIONTIME" : null);
+  if (!field) return {sql:base + "\n-- Add the required partition filter here\nLIMIT 10",
+    hint:"The partition field is unknown. Load full metadata or add the required filter before estimating."};
+  const pseudo = field === "_PARTITIONTIME" || field === "_PARTITIONDATE";
+  const key = pseudo ? field : quoted(field);
+  const type = pseudo ? (field === "_PARTITIONTIME" ? "TIMESTAMP" : "DATE") : t.columns.find(c => c.path === field)?.type;
+  let predicate = key + " IS NOT NULL", hint = "The example includes all non-null partitions.";
+  if ((t.partition?.kind || kind) === "RANGE") {
+    const {start, end, interval} = t.partition?.range || {};
+    // Keep integer partition boundaries exact beyond JavaScript's safe integer range.
+    if ([start,end,interval].every(n => /^-?\d+$/.test(String(n))) && BigInt(interval) > 0n && BigInt(end) > BigInt(start)) {
+      const next = BigInt(start) + BigInt(interval);
+      predicate = `${key} >= ${start} AND ${key} < ${next < BigInt(end) ? next : end}`;
+      hint = "The example selects the first integer partition.";
+    }
+  } else if (type === "DATE") {
+    predicate = `${key} BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND CURRENT_DATE()`;
+    hint = "The example covers today and the previous six days in UTC.";
+  } else if (type === "TIMESTAMP" || type === "DATETIME") {
+    predicate = `${key} >= ${type}_SUB(CURRENT_${type}(), INTERVAL 7 DAY) AND ${key} < CURRENT_${type}()`;
+    hint = "The example covers the past seven days in UTC.";
+  }
+  return {sql:`${base}\nWHERE ${predicate}\nLIMIT 10`, hint};
+}
+
+function viewSection(t) {
+  if (!t.view_sql && !t.materialized_view) return "";
+  return `<details class="view-definition"><summary>Saved view definition</summary>
+    ${t.view_sql ? `<pre>${esc(t.view_sql)}</pre><button id="copy-view">Copy SQL</button> <span id="copy-status" role="status" class="hint"></span>` : ""}
+    ${t.materialized_view ? `<h3>Materialized view settings and status</h3><pre>${esc(JSON.stringify(t.materialized_view, null, 2))}</pre>` : ""}
+  </details>`;
+}
+
 function renderTable(t) {
+  const same = $("#sql")?.dataset.table === t.fqn;
+  if (same) rememberEditor();
   const view = viewSeq, render = ++renderSeq;
   const active = () => view === viewSeq && render === renderSeq && current === t.fqn;
   const maxScan = Math.max(1, ...t.columns.map(c => c.scan_bytes || 0));
@@ -551,16 +623,19 @@ function renderTable(t) {
   const hasDesc = t.columns.some(c => c.description);  // public datasets rarely have any
   const hasMetadata = t.columns.some(c => c.metadata && Object.keys(c.metadata).length);
   const fullUsd = t.full_scan_usd;
+  const example = exampleQuery(t);
   const tableDataset = t.dataset || t.fqn.slice(0, t.fqn.lastIndexOf("."));
   const tableProject = tableDataset.slice(0, tableDataset.lastIndexOf("."));
   $("#detail").innerHTML = `${crumbs(tableProject, tableDataset)}
     <h2>${esc(t.fqn)}</h2>
+    <div id="table-status" role="status" class="err"></div>
     <div class="chips">
       <span class="chip">${esc(t.type)}</span>
       <span class="chip num">${num(t.num_rows)} rows</span>
       <span class="chip num">${bytes(t.num_bytes)}</span>
       <span class="chip cost" title="US on-demand scan estimate including the billing minimum; excludes free tier and discounts">full scan ${usd(fullUsd)}</span>
       <span class="chip" title="${esc(t.modified)}">modified ${ago(t.modified)}</span>
+      <span class="chip" title="${esc(t.harvested_at)}">harvested ${localTime(t.harvested_at)}</span>
       ${t.partitioning ? `<span class="chip">partitioned ${esc(t.partitioning)}${t.num_partitions != null ? ` · ${num(t.num_partitions)} partitions` : ""}</span>` : ""}
       ${t.require_partition_filter ? `<span class="chip cost">partition filter required</span>` : ""}
       ${t.clustering ? `<span class="chip">clustered ${esc(t.clustering)}</span>` : ""}
@@ -572,7 +647,7 @@ function renderTable(t) {
     ${t.description ? `<p class="desc">${esc(t.description)}</p>` : ""}
     ${(t.notes || []).length ? `<ul class="notes">${t.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
     ${t.metadata_level === "inventory" ? '<p class="notes">Inventory only: schemas and view SQL have not been loaded. Column searches do not cover this table.</p><button id="load-metadata">Load full table metadata · free</button><span id="metadata-error" class="err"></span>' : ""}
-    ${detailsSection(t)}
+    ${viewSection(t)}${detailsSection(t)}
     ${t.partition?.ingestion_time ? '<p class="notes">Ingestion-time partitioning uses the virtual _PARTITIONTIME column (and _PARTITIONDATE for daily partitions). It is not a stored schema column.</p>' : ""}
     ${t.partition?.range ? `<p class="hint">Partition range: ${esc(t.partition.range.start)} to ${esc(t.partition.range.end)} (exclusive), interval ${esc(t.partition.range.interval)}.</p>` : ""}
 
@@ -601,11 +676,21 @@ function renderTable(t) {
       <label>Rank by<select id="query-rank"><option value="billed_bytes">Billed bytes</option><option value="slot_ms">Slot time</option></select></label>
       <button id="load-queries">Load top queries</button></div>
     <p class="hint">Uses existing credentials. Searches the job project where queries ran, which may differ from the table's project. Project-wide visibility requires permission to see other users' job metadata.</p><div id="queries-out"></div>
-    <h3>Cost guard <span class="hint">paste SQL, see what it would scan · dry run · free, nothing executes</span></h3>
-    <textarea id="sql" spellcheck="false" maxlength="100000">SELECT *\nFROM \`${esc(t.fqn.replace(/\\/g, "\\\\").replace(/`/g, "\\`"))}\`\nLIMIT 10</textarea>
+    <h3>Cost guard <span class="hint">Check a query with a dry run. The SQL never executes.</span></h3>
+    ${example.hint ? `<p class="hint">${esc(example.hint)} Edit the predicate to fit your query. LIMIT does not cap bytes scanned.</p>` : ""}
+    <textarea id="sql" aria-label="SQL draft" data-table="${esc(t.fqn)}" spellcheck="false" maxlength="100000">${esc(example.sql)}</textarea>
     <div><button id="est">Estimate</button></div>
     <div id="estout" class="est"></div>`;
 
+  restoreEditor(t.fqn, same);
+  if ($("#copy-view")) $("#copy-view").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(t.view_sql);
+      if (active()) $("#copy-status").textContent = "SQL copied.";
+    } catch {
+      if (active()) $("#copy-status").textContent = "Clipboard unavailable. Select and copy the SQL above.";
+    }
+  };
   if ($("#load-metadata")) $("#load-metadata").onclick = async e => {
     e.target.disabled = true;
     try { const updated = await api("/api/load-metadata", {fqn:t.fqn}); if (active()) renderTable(updated); }
@@ -614,7 +699,7 @@ function renderTable(t) {
   $("#est").onclick = estimate;
   let querySeq = 0;
   const invalidateQueries = () => { ++querySeq; $("#queries-out").textContent = ""; $("#load-queries").disabled = false; };
-  for (const id of ["query-days", "query-project", "query-scope", "query-rank"]) $("#" + id).oninput = invalidateQueries;
+  for (const id of queryFields) $("#" + id).oninput = invalidateQueries;
   $("#load-queries").onclick = async () => {
     const mine = ++querySeq, stillActive = () => active() && mine === querySeq;
     const days = Number($("#query-days").value);
@@ -677,16 +762,24 @@ async function estimate() {
 }
 
 async function open(fqn) {
+  const same = detailKind === "table" && current === fqn && $("#sql")?.dataset.table === fqn;
   setPage("catalog");
   detailKind = "table";
-  const my = ++viewSeq;
-  ++renderSeq;
+  if (!same) { ++viewSeq; ++renderSeq; }
+  const my = ++tableRequest, view = viewSeq, render = renderSeq;
+  const active = () => my === tableRequest && view === viewSeq && render === renderSeq;
   current = fqn;
   document.querySelectorAll(".r").forEach(el => el.classList.toggle("sel", el.dataset.fqn === fqn));
   history.replaceState(null, "", "#" + encodeURIComponent(fqn));
-  $("#detail").textContent = "Loading…";
-  try { const t = await api("/api/table?fqn=" + encodeURIComponent(fqn)); if (my === viewSeq) renderTable(t); }
-  catch (err) { if (my === viewSeq) $("#detail").innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  if (!same) $("#detail").textContent = "Loading…";
+  try {
+    const t = await api("/api/table?fqn=" + encodeURIComponent(fqn));
+    if (active()) renderTable(t);
+  } catch (err) {
+    if (!active()) return;
+    if (same) $("#table-status").textContent = "Showing the previous table details. " + err.message;
+    else $("#detail").innerHTML = `<div class="err">${esc(err.message)}</div>`;
+  }
 }
 
 function costSummary(r) {
