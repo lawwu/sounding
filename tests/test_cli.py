@@ -187,3 +187,32 @@ def test_describe_says_when_the_table_was_harvested(seed, monkeypatch, capsys):
     seed()
     code, out = run(monkeypatch, capsys, "describe", "p.d.t")
     assert code == 0 and json.loads(out.out)["harvested_at"].endswith("+00:00")
+
+
+def test_direct_harvest_reports_exclusions_and_partial_coverage(monkeypatch, capsys):
+    seen = []
+    def harvest(datasets, progress, **options):
+        seen.append((datasets, options))
+        return bq.free_api_receipt("tables.get") | {
+            "coverage": {"p.d": {"status": "partial", "warnings": ["Row samples were unavailable."]}}}
+    monkeypatch.setattr(bq, "harvest", harvest)
+    code, out = run(monkeypatch, capsys, "harvest", "p.d", "p._hidden", "_other", "--include-preview-rows")
+    assert code == 0 and seen == [(["p.d"], {"include_preview_rows": True})]
+    assert "p._hidden" in out.err and "_other" in out.err
+    assert "p.d: Row samples were unavailable." in out.err
+    code, out = run(monkeypatch, capsys, "harvest", "p._hidden")
+    assert code == 0 and len(seen) == 1 and "--include-hidden" in out.err
+    code, out = run(monkeypatch, capsys, "harvest", "p._hidden", "_other", "--include-hidden")
+    assert code == 0 and seen[-1] == (["p._hidden", "_other"], {})
+
+
+def test_scan_rejection_returns_failure_json_and_preview_receipt(monkeypatch, capsys):
+    from google.api_core.exceptions import Forbidden
+    from test_workload import monitor_client
+    c, preview, _ = monitor_client(monkeypatch)
+    c.query.side_effect = [preview, Forbidden("private denial")]
+    code, out = run(monkeypatch, capsys, "query-opportunities", "--location", "EU", "--allow-billed")
+    assert code == 2
+    report = json.loads(out.out)
+    assert report["status"] == "failed" and report["preview_receipt"]["free"]
+    assert "private denial" not in out.out and c.query.call_count == 2

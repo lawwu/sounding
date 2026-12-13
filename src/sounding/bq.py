@@ -14,6 +14,7 @@ import json
 import math
 import hashlib
 import os
+import re
 import sys
 import threading
 import uuid
@@ -49,6 +50,17 @@ def client() -> bigquery.Client:
     return bigquery.Client(project=JOB_PROJECT)
 
 
+def dataset_reference(dataset: str, default_project: str | None = None) -> bigquery.DatasetReference:
+    text(dataset, "dataset", 1300)
+    try:
+        ref = bigquery.DatasetReference.from_string(dataset, default_project=default_project)
+    except ValueError as error:
+        raise SoundingError("Use a fully qualified dataset: project.dataset.") from error
+    if not ref.project or not re.fullmatch(r"[A-Za-z0-9_]{1,1024}", ref.dataset_id):
+        raise SoundingError("Dataset names must contain only letters, digits and underscores.")
+    return ref
+
+
 def project_datasets(project: str, *, include_hidden=False) -> dict:
     """Discover accessible datasets; hidden names require explicit inclusion."""
     workload.identifier(project, "project")
@@ -57,7 +69,9 @@ def project_datasets(project: str, *, include_hidden=False) -> dict:
     try:
         for page in c.list_datasets(project=project, page_size=1000, timeout=30, include_all=include_hidden).pages:
             unreachable.update((page._raw_page or {}).get("unreachable", []))
-            datasets.extend(f"{d.project}.{d.dataset_id}" for d in page)
+            # A project number can resolve to a named project in the response.
+            # Keep the requested identity for filtering and checkpoint validation.
+            datasets.extend(f"{project}.{d.dataset_id}" for d in page)
     finally:
         c.close()
     return {"datasets": sorted(set(datasets)), "unreachable": sorted(unreachable),
@@ -162,14 +176,13 @@ def harvest(datasets: list[str], progress: Quiet | None = None, *, include_previ
     # Fail early on unsupported catalogs, but release the connection before network I/O.
     with catalog.connect():
         pass
-    c = client()
-    refs = []
-    for raw_ds in datasets:  # validate every name before any network call
-        text(raw_ds, "dataset")
-        try:
-            refs.append(bigquery.DatasetReference.from_string(raw_ds, default_project=c.project))
-        except ValueError as error:
-            raise SoundingError("Dataset must be dataset or project.dataset.") from error
+    with closing(progress), closing(client()) as c:
+        return _harvest(c, datasets, progress, include_preview_rows)
+
+
+def _harvest(c: bigquery.Client, datasets, progress, include_preview_rows):
+    # Validate and deduplicate aliases before any network call.
+    refs = list(dict.fromkeys(dataset_reference(ds, c.project) for ds in datasets))
     counts = {"datasets.get": 0, "tables.get": 0, "routines.get": 0, "models.get": 0}
     coverage = {}
     counts_lock = threading.Lock()
@@ -300,8 +313,6 @@ def harvest(datasets: list[str], progress: Quiet | None = None, *, include_previ
             except Exception as error:
                 errors.append(error)
                 progress.log(f"{ds}: failed ({type(error).__name__}); its previous snapshot stays current")
-    progress.close()
-    c.close()
     if errors:
         raise errors[0]
     receipt = free_api_receipt("datasets.get", "tables.list", "tables.get", "routines.list", "routines.get",
@@ -324,7 +335,7 @@ def harvest_inventory(datasets, progress=None):
     coverage, calls = {}, 0
     try:
         for dataset in datasets:
-            ref = bigquery.DatasetReference.from_string(dataset, default_project=c.project)
+            ref = dataset_reference(dataset, c.project)
             ds = str(ref)
             resource = c.get_dataset(ref).to_api_repr()
             refs = [i.reference for i in c.list_tables(ds)]

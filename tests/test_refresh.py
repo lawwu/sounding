@@ -349,3 +349,43 @@ def test_checkpoint_authority_does_not_depend_on_wall_clock_order(monkeypatch, i
     assert observed['id'] == saved['id']
     assert observed['requested_datasets'] == ['p.external']
     assert observed['status'] == ('interrupted' if interrupted else 'complete')
+
+
+@pytest.mark.parametrize("problem", ["owner", "unqualified", "non_list", "extra_filter", "bad_filter", "samples", "bad_project"])
+def test_invalid_saved_discovery_cannot_change_scope(monkeypatch, problem):
+    job = refresh.Job(projects=["p"])
+    state = json.loads(json.dumps(job.state))
+    project = dict(project="p", status="complete", datasets=1, discovered_datasets=["p.d"])
+    state.update(status="interrupted", projects=[project])
+    if problem == "owner":
+        project["discovered_datasets"] = ["other.d"]
+    elif problem == "unqualified":
+        project["discovered_datasets"] = ["d"]
+    elif problem == "non_list":
+        project["discovered_datasets"] = "p.d"
+    elif problem == "bad_project":
+        project.update(project="q", discovered_datasets=["q.d"])
+    elif problem == "extra_filter":
+        state["filters"]["projects"] = ["q"]
+    elif problem == "samples":
+        state["include_preview_rows"] = 0
+    else:
+        state["filters"]["include_hidden"] = 0
+    job.checkpoint.write_text(json.dumps(state))
+    saved = job.checkpoint.read_bytes()
+    discover, harvest = Mock(), Mock()
+    monkeypatch.setattr(bq, "project_datasets", discover)
+    monkeypatch.setattr(bq, "harvest", harvest)
+    result = refresh.Job(projects=["p"], resume=True).run()
+    assert result["status"] == "failed" and "new refresh" in result["message"]
+    assert job.checkpoint.read_bytes() == saved
+    discover.assert_not_called()
+    harvest.assert_not_called()
+
+
+def test_project_number_retained_when_discovery_returns_name(monkeypatch):
+    client = Mock()
+    page = [NS(project="named-project", dataset_id="d")]
+    client.list_datasets.return_value = NS(pages=[type("Page", (list,), {"_raw_page": {}})(page)])
+    monkeypatch.setattr(bq, "client", lambda: client)
+    assert bq.project_datasets("123")["datasets"] == ["123.d"]

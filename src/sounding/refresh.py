@@ -16,7 +16,6 @@ from typing import TypedDict, NotRequired
 from fnmatch import fnmatchcase
 from google.api_core.exceptions import TooManyRequests, ServiceUnavailable, InternalServerError, GatewayTimeout, DeadlineExceeded, RetryError
 import datetime as dt
-import re
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -61,6 +60,14 @@ def _read_checkpoint(path):
         dt.datetime.fromisoformat(state["started_at"])
         if state.get("finished_at") is not None:
             dt.datetime.fromisoformat(state["finished_at"])
+        explicit, requested = targets(state.get("requested_datasets"), state.get("requested_projects"))
+        allowed_projects = set(requested)
+        if any(type(state.get(k)) is not bool for k in ("inventory_only", "include_preview_rows")):
+            raise ValueError
+        if state["inventory_only"] and state["include_preview_rows"]:
+            raise ValueError
+        _validate_filters(state.get("filters"))
+        integer(state.get("project_concurrency"), "project_concurrency", 1, 4)
         for collection, identity in (("projects", "project"), ("datasets", "dataset")):
             if not isinstance(state.get(collection), list):
                 raise ValueError
@@ -68,13 +75,29 @@ def _read_checkpoint(path):
                 if (not isinstance(row, dict) or not isinstance(row.get(identity), str)
                         or row.get("status") not in {"queued", "running"} | FINISHED_ROWS | {"interrupted"}):
                     raise ValueError
-                if collection == "datasets" and any(type(row.get(k)) is not int or row[k] < 0 for k in ("done", "total")):
-                    raise ValueError
+                if collection == "datasets":
+                    if any(type(row.get(k)) is not int or row[k] < 0 for k in ("done", "total")):
+                        raise ValueError
+                    if _dataset_project(row["dataset"]) not in allowed_projects and row["dataset"] not in explicit:
+                        raise ValueError
+                else:
+                    if row["project"] not in allowed_projects:
+                        raise ValueError
+                    discovered = row.get("discovered_datasets", [])
+                    if not isinstance(discovered, list):
+                        raise ValueError
+                    for name in discovered:
+                        if _dataset_project(name) != row["project"]:
+                            raise ValueError
         return _snapshot(state)
     except FileNotFoundError:
         raise
     except (OSError, ValueError, TypeError) as error:
         raise SoundingError("Saved refresh progress could not be read. Start a new refresh instead of resuming.") from error
+
+
+def _dataset_project(dataset):
+    return workload.identifier(bq.dataset_reference(dataset).project, "project")
 
 
 def targets(datasets=None, projects=None):
@@ -84,14 +107,9 @@ def targets(datasets=None, projects=None):
         raise SoundingError("datasets and projects must be lists.")
     if len(datasets) > 1000 or len(projects) > 25 or not (datasets or projects):
         raise SoundingError("Select at least one dataset or project, up to 1000 datasets and 25 projects per refresh.")
-    normalized = []
     for dataset in datasets:
-        text(dataset, "dataset", 1300)
-        project, separator, name = dataset.rpartition(".")
-        if not separator or not re.fullmatch(r"[A-Za-z0-9_]{1,1024}", name):
-            raise SoundingError("Use a fully qualified dataset: project.dataset.")
-        normalized.append(workload.identifier(project, "project") + "." + name)
-    return list(dict.fromkeys(normalized)), list(dict.fromkeys(workload.identifier(p, "project") for p in projects))
+        _dataset_project(dataset)
+    return list(dict.fromkeys(datasets)), list(dict.fromkeys(workload.identifier(p, "project") for p in projects))
 
 
 class DatasetProgress(Quiet):
@@ -117,6 +135,29 @@ class Filters(TypedDict):
     include_datasets: list[str]
     exclude_datasets: list[str]
     include_hidden: bool
+
+
+def _validate_filters(filters):
+    if not isinstance(filters, dict) or type(filters.get("include_hidden")) is not bool:
+        raise SoundingError("include_hidden must be a boolean.")
+    if filters.keys() != {"include_hidden", "include_datasets", "exclude_datasets"}:
+        raise SoundingError("Invalid dataset filters.")
+    for key in ("include_datasets", "exclude_datasets"):
+        patterns = filters.get(key)
+        if not isinstance(patterns, list) or len(patterns) > 100:
+            raise SoundingError(f"{key} must be a list of up to 100 patterns.")
+        for pattern in patterns:
+            text(pattern, key, 1300)
+
+
+def dataset_allowed(dataset: str, *, include_hidden=False, include_datasets=(), exclude_datasets=()) -> bool:
+    """Direct harvest also accepts unqualified aliases. Both paths exclude hidden names."""
+    name = dataset.rsplit(".", 1)[-1]
+    if name.startswith("_") and not include_hidden:
+        return False
+    def matches(patterns):
+        return any(fnmatchcase(dataset, p) or fnmatchcase(name, p) for p in patterns)
+    return (not include_datasets or matches(include_datasets)) and not matches(exclude_datasets)
 
 
 class RefreshState(TypedDict):
@@ -145,18 +186,14 @@ class Job:
         self.datasets, self.projects = targets(datasets, projects)
         if not isinstance(include_preview_rows, bool):
             raise SoundingError("include_preview_rows must be a boolean.")
-        for name, value in (("inventory_only", inventory_only), ("include_hidden", include_hidden), ("resume", resume)):
+        for name, value in (("inventory_only", inventory_only), ("resume", resume)):
             if not isinstance(value, bool):
                 raise SoundingError(f"{name} must be a boolean.")
         if inventory_only and include_preview_rows:
             raise SoundingError("Inventory mode cannot include preview rows.")
         integer(project_concurrency, "project_concurrency", 1, 4)
         self.filters: Filters = {"include_datasets": [] if include_datasets is None else include_datasets, "exclude_datasets": [] if exclude_datasets is None else exclude_datasets, "include_hidden": include_hidden}
-        for key, patterns in (("include_datasets", self.filters["include_datasets"]), ("exclude_datasets", self.filters["exclude_datasets"])):
-            if not isinstance(patterns, list) or len(patterns) > 100:
-                raise SoundingError(f"{key} must be a list of up to 100 patterns.")
-            for pattern in patterns:
-                text(pattern, key, 1300)
+        _validate_filters(self.filters)
         self.inventory_only, self.project_concurrency, self.resume = inventory_only, project_concurrency, resume
         self.checkpoint = Path(str(catalog.CATALOG) + '.refresh.json')
         self.include_preview_rows = include_preview_rows
@@ -254,14 +291,6 @@ class Job:
         with self.lock:
             self.state = previous
 
-    def _allowed(self, dataset):
-        name = dataset.rsplit('.', 1)[-1]
-        def matches(patterns):
-            return any(fnmatchcase(dataset, p) or fnmatchcase(name, p) for p in patterns)
-        return ((self.filters['include_hidden'] or not name.startswith('_'))
-                and (not self.filters['include_datasets'] or matches(self.filters['include_datasets']))
-                and not matches(self.filters['exclude_datasets']))
-
     def _retry(self, call, row):
         for attempt in range(3):
             try:
@@ -289,6 +318,8 @@ class Job:
             try:
                 kwargs = {'include_hidden': True} if self.filters['include_hidden'] else {}
                 discovered = self._retry(lambda: bq.project_datasets(project, **kwargs), row)
+                if any(_dataset_project(ds) != project for ds in discovered["datasets"]):
+                    raise SoundingError("Discovery returned a dataset outside the selected project.")
                 with catalog.connect(write=True) as con:
                     con.execute("INSERT OR REPLACE INTO projects VALUES (?, ?)", [project, dt.datetime.now(dt.UTC)])
                 with self.lock:
@@ -306,9 +337,10 @@ class Job:
             datasets.extend(row.get('discovered_datasets', []))
         previous_datasets = {r['dataset']: r for r in self.state['datasets']}
         with self.lock:
-            self.state['excluded_datasets'] = sorted(ds for ds in set(datasets) if not self._allowed(ds))
+            excluded = {ds for ds in set(datasets) if not dataset_allowed(ds, **self.filters)}
+            self.state['excluded_datasets'] = sorted(excluded)
             self.state["datasets"] = [previous_datasets.get(ds, {"dataset": ds, "status": "queued", "done": 0, "total": 0,
-                                       "message": None}) for ds in sorted(set(datasets)) if self._allowed(ds)]
+                                       "message": None}) for ds in sorted(set(datasets) - excluded)]
             self.state["phase"] = "harvesting"
         self._checkpoint()
         groups = {}

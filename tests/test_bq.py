@@ -670,3 +670,15 @@ def test_remote_failure_closes_client(monkeypatch, seed, action):
         {"preview": lambda: bq.preview("p.d.t"), "dry_run": lambda: bq.dry_run("SELECT 1"),
          "inspect": lambda: bq.inspect_query_job("job", "US"), "costs": lambda: bq.column_costs("p.d.t")}[action]()
     c.close.assert_called_once()
+
+
+def test_harvest_normalizes_before_deduplication_and_closes_on_invalid_input(monkeypatch):
+    c = fake_client(monkeypatch)
+    bq.harvest(["d", "p.d"])
+    c.list_tables.assert_called_once_with("p.d")
+    c.close.assert_called_once()
+    c.reset_mock()
+    with pytest.raises(SoundingError):
+        bq.harvest(["p.d", "bad.extra.parts"])
+    c.get_dataset.assert_not_called()
+    c.close.assert_called_once()

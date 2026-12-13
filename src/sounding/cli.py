@@ -141,9 +141,22 @@ def _main() -> None:
     if getattr(a, "include_preview_rows", False):
         print("Warning: including preview rows can add a material delay (one extra data-read request per native table). "
               "Up to 10 rows / 256 KB per table will be stored locally. Metadata is saved before row downloads finish.", file=sys.stderr)
-    if a.cmd == "harvest" and not a.project and not (a.inventory_only or a.include_dataset or a.exclude_dataset or a.include_hidden or a.resume or a.project_concurrency != 1):
+    if a.cmd == "harvest" and not a.project and not (a.inventory_only or a.include_dataset or a.exclude_dataset or a.resume or a.project_concurrency != 1):
+        from .refresh import dataset_allowed
+        datasets = []
+        for dataset in a.datasets:
+            if dataset_allowed(dataset, include_hidden=a.include_hidden):
+                datasets.append(dataset)
+            else:
+                print(f"Skipping hidden dataset {dataset}. Use --include-hidden to include it.", file=sys.stderr)
+        if not datasets:
+            return
         kwargs = {"include_preview_rows": True} if a.include_preview_rows else {}
-        print(_receipt_line(bq.harvest(a.datasets, for_terminal("harvesting"), **kwargs)), file=sys.stderr)
+        receipt = bq.harvest(datasets, for_terminal("harvesting"), **kwargs)
+        for dataset, coverage in receipt.get("coverage", {}).items():
+            for warning in coverage.get("warnings", []):
+                print(f"{dataset}: {warning}", file=sys.stderr)
+        print(_receipt_line(receipt), file=sys.stderr)
     elif a.cmd in ("refresh", "harvest"):
         from .refresh import Job
         result = Job(a.datasets, a.project, for_terminal("refreshing"), include_preview_rows=a.include_preview_rows,
