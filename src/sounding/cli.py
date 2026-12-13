@@ -15,6 +15,7 @@
   sounding cost-report [--hours 24]    # jobs this identity ran in the job project, with billed bytes
   sounding table-queries project.dataset.table [--days 30]  # free job history
   sounding query-opportunities --location US  # preview a capped workload scan
+  sounding query-reports               # list saved scans and their report IDs
   sounding query-report [report_id]    # reopen a saved workload report, locally
   sounding inspect-job <job_id> --location US  # free execution details
   sounding mcp                         # stdio MCP server for agents
@@ -181,7 +182,8 @@ def _main() -> None:
             with catalog.connect() as con:
                 page = catalog.search(con, a.q, offset=offset, project=a.project, dataset=a.dataset)
             if offset == 0 and a.q and page["inventory_tables"]:
-                print(f"{page['inventory_tables']} table(s) searched by name only. Load schemas to search columns.",
+                count = page["inventory_tables"]
+                print(f"{count} table{'' if count == 1 else 's'} searched by name only. Load schemas to search columns.",
                       file=sys.stderr)
             for r in page["items"]:
                 size = "unknown" if r["bytes"] is None else f"{r['bytes'] / 1e9:.2f} GB"
@@ -215,9 +217,6 @@ def _main() -> None:
         while offset is not None:
             with catalog.connect() as con:
                 page = catalog.search_routines(con, a.q, offset=offset)
-            if offset == 0 and a.q and page["inventory_tables"]:
-                print(f"{page['inventory_tables']} table(s) searched by name only. Load schemas to search columns.",
-                      file=sys.stderr)
             for r in page["items"]:
                 returns = f" -> {r['returns']}" if r["returns"] else ""
                 print(f"{r['type'] or '':<22} {r['routine']}{r['signature']}{returns}")
