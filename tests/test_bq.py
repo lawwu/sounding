@@ -205,6 +205,7 @@ def test_unconfirmed_dry_run_receipt_is_flagged(monkeypatch, response):
     c.query.return_value = job
     out = bq.dry_run("SELECT id FROM `p.d.t`")
     assert out["receipt"]["free"] is False
+    assert "free status unconfirmed" in out["source"]
     assert any("did not confirm a free dry run" in w for w in out["warnings"])
 
 
@@ -227,9 +228,27 @@ def job_listing(job_id, kind="query", billed="0", **query):
         bigquery.QueryJob.from_api_repr(resource, Mock(project="p"))
 
 
-def test_cost_report_with_no_jobs_proves_nothing_was_billed(monkeypatch):
+class JobPage(list):
+    def __init__(self, jobs, unreachable=()):
+        super().__init__(jobs)
+        self._raw_page = {"unreachable": list(unreachable)}
+
+
+def test_cost_report_keeps_coverage_even_on_empty_pages(monkeypatch):
     c = fake_client(monkeypatch)
-    c.list_jobs.return_value = []
+    for jobs in ([], [job_listing("a", billed="100")]):
+        c.list_jobs.return_value = NS(pages=[JobPage([], ["EU"]), JobPage(jobs, ["EU", "US"])])
+        report = bq.cost_report()
+        assert report["unreachable"] == ["EU", "US"] and not report["complete"]
+        assert report["billed_bytes"] is None and report["usd_on_demand"] is None
+        assert report["known_billed_bytes"] == (100 if jobs else 0)
+        assert report["known_billed_jobs"] == len(jobs)
+        assert any("EU" in w and "US" in w for w in report["warnings"])
+
+
+def test_cost_report_with_no_jobs_and_complete_coverage(monkeypatch):
+    c = fake_client(monkeypatch)
+    c.list_jobs.return_value = NS(pages=[JobPage([])])
     r = bq.cost_report(24)
     assert (r["project"], r["job_count"], r["billed_bytes"], r["usd_on_demand"], r["jobs"]) == ("p", 0, 0, 0.0, [])
     kwargs = c.list_jobs.call_args.kwargs
@@ -240,14 +259,14 @@ def test_cost_report_with_no_jobs_proves_nothing_was_billed(monkeypatch):
 
 def test_cost_report_sums_bigquery_billed_bytes(monkeypatch):
     c = fake_client(monkeypatch)
-    c.list_jobs.return_value = [job_listing("a", billed=str(10 * 2**20), statementType="SELECT"),
-                                job_listing("b", billed="0", cacheHit=True)]
+    c.list_jobs.return_value = NS(pages=[JobPage([job_listing("a", billed=str(10 * 2**20), statementType="SELECT"),
+                                                  job_listing("b", billed="0", cacheHit=True)])])
     r = bq.cost_report(1)
     assert all(row["project"] == "p" and "location" in row for row in r["jobs"])
     assert r["job_count"] == 2 and r["billed_bytes"] == 10 * 2**20
     assert r["usd_on_demand"] == catalog.usd(10 * 2**20)
     assert r["jobs"][0]["created"].endswith("+00:00") and r["jobs"][1]["cache_hit"] is True
-    c.list_jobs.return_value = [job_listing("a", billed=None)]
+    c.list_jobs.return_value = NS(pages=[JobPage([job_listing("a", billed=None)])])
     r = bq.cost_report(1)
     assert r["billed_bytes"] is None and r["usd_on_demand"] is None
     assert any("total is unknown" in w for w in r["warnings"])
@@ -259,8 +278,9 @@ def test_cost_report_bounds_and_truncation(monkeypatch):
             bq.cost_report(hours)
     c = fake_client(monkeypatch)
     monkeypatch.setattr(bq, "COST_REPORT_MAX_JOBS", 2)
-    c.list_jobs.return_value = [job_listing(str(i)) for i in range(3)]
+    c.list_jobs.return_value = NS(pages=[JobPage([job_listing(str(i)) for i in range(3)])])
     r = bq.cost_report(1)
+    assert not r["complete"] and r["billed_bytes"] is None and r["usd_on_demand"] is None
     assert r["truncated"] and r["job_count"] == 2 and any("Use a shorter window" in w for w in r["warnings"])
 
 
@@ -270,7 +290,7 @@ def test_cost_report_groups_repeated_sql_and_excludes_children(monkeypatch):
     other._properties["configuration"]["query"]["query"] = "SELECT 2"
     child._properties["statistics"]["parentJobId"] = "a"
     missing._properties["configuration"]["query"].pop("query")
-    c.list_jobs.return_value = [a,b,other,child,missing]
+    c.list_jobs.return_value = NS(pages=[JobPage([a,b,other,child,missing])])
     result = bq.cost_report()
     top = result["query_groups"][0]
     assert top["executions"] == 2 and top["known_billed_bytes"] == 300
@@ -290,7 +310,7 @@ def test_column_costs_qualify_and_escape_identifiers(seed, monkeypatch):
         # A reader can open while a cost calculation is in progress.
         with catalog.connect() as con:
             assert catalog.stats(con)["tables"] == 1
-        return {"bytes": 42}
+        return {"bytes": 42, "estimate_status": "estimated"}
     monkeypatch.setattr(bq, "dry_run", dry)
     result = bq.column_costs("p.d.t")
     assert result["columns"] == [("t",42),("back`tick\\name",42)]
@@ -579,7 +599,7 @@ def test_column_costs_satisfy_a_required_partition_filter(seed, monkeypatch, par
     calls = []
     def dry(sql):
         calls.append(sql)
-        return {"bytes": 30 if "`event_date` FROM" in sql else 100}  # every run also reads event_date
+        return {"estimate_status": "estimated", "bytes": 30 if "`event_date` FROM" in sql else 100}  # every run also reads event_date
     monkeypatch.setattr(bq, "dry_run", dry)
     result = bq.column_costs("p.d.t")
     assert all(sql.endswith(where) for sql in calls)
@@ -593,7 +613,7 @@ def test_column_costs_satisfy_a_required_partition_filter(seed, monkeypatch, par
 def test_unknown_partition_column_bytes_make_other_costs_unknown(seed, monkeypatch):
     seed([table_row(partitioning="DAY:event_date", require_partition_filter=True)],
          [column_row("event_date"), column_row("title")])
-    monkeypatch.setattr(bq, "dry_run", lambda sql: {"bytes": None if "`event_date` FROM" in sql else 100})
+    monkeypatch.setattr(bq, "dry_run", lambda sql: {"estimate_status": "estimated", "bytes": None if "`event_date` FROM" in sql else 100})
     assert bq.column_costs("p.d.t")["columns"] == [("event_date", None), ("title", None)]
 
 
@@ -606,3 +626,88 @@ def test_table_deleted_between_list_and_get_is_skipped(monkeypatch):
     assert receipt["get_calls"]["tables.get"] == 1
     with catalog.connect() as con:
         assert [r["table"] for r in catalog.search(con)["items"]] == ["p.d.kept"]
+
+
+@pytest.mark.parametrize("query_ms,job_ms,expected", [
+    ("0", "12", 0), ("20", "12", 20), (None, "12", 12), (None, None, None),
+])
+def test_slot_time_is_consistent_across_readers(monkeypatch, query_ms, job_ms, expected):
+    from sounding import source
+    c = fake_client(monkeypatch)
+    job = job_listing("one", totalSlotMs=query_ms)
+    job._properties["statistics"]["totalSlotMs"] = job_ms
+    c.list_jobs.return_value = NS(pages=[JobPage([job])])
+    c.get_job.return_value = job
+    assert source.job_record(job)["slot_ms"] == expected
+    assert bq.cost_report()["jobs"][0]["slot_ms"] == expected
+    assert bq.inspect_query_job("one", "US")["slot_ms"] == expected
+
+
+@pytest.mark.parametrize("baseline,combined,expected", [
+    ("UPPER_BOUND", "UPPER_BOUND", [None, None]),
+    ("PRECISE", "UPPER_BOUND", [100, None]),
+    ("UPPER_BOUND", "PRECISE", [None, None]),
+    ("PRECISE", "PRECISE", [100, 0]),
+])
+def test_column_estimates_only_store_precise_differences(seed, monkeypatch, baseline, combined, expected):
+    seed([table_row(partitioning="DAY:day", require_partition_filter=True)],
+         [column_row("day", scan_bytes=1000), column_row("title", scan_bytes=2000)])
+    c = fake_client(monkeypatch)
+    c.query.side_effect = lambda sql, **kw: query_job(100, accuracy=baseline if "`day` FROM" in sql else combined)
+    result = bq.column_costs("p.d.t")
+    assert [size for _, size in result["columns"]] == expected
+    with catalog.connect() as con:
+        assert [r["scan_bytes"] for r in catalog.describe(con, "p.d.t")["columns"]] == expected
+    if None in expected:
+        assert any("Upper bounds" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("action", ["preview", "dry_run", "inspect", "costs"])
+def test_remote_failure_closes_client(monkeypatch, seed, action):
+    seed()
+    c = fake_client(monkeypatch)
+    c.query.side_effect = c.get_job.side_effect = c.get_table.side_effect = RuntimeError("offline")
+    with pytest.raises(RuntimeError, match="offline"):
+        {"preview": lambda: bq.preview("p.d.t"), "dry_run": lambda: bq.dry_run("SELECT 1"),
+         "inspect": lambda: bq.inspect_query_job("job", "US"), "costs": lambda: bq.column_costs("p.d.t")}[action]()
+    c.close.assert_called_once()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_column_batch_shares_one_client_until_all_workers_finish(seed, monkeypatch, fail):
+    seed(columns=[column_row("one"), column_row("two"), column_row("three")])
+    client = Mock()
+    make = Mock(return_value=client)
+    monkeypatch.setattr(bq, "client", make)
+    barrier = threading.Barrier(3, timeout=5)
+    def query(sql, **kwargs):
+        barrier.wait()
+        client.close.assert_not_called()
+        if fail and "two" in sql:
+            raise RuntimeError("failed column")
+        return query_job(300)
+    client.query.side_effect = query
+    if fail:
+        with pytest.raises(RuntimeError, match="failed column"):
+            bq.column_costs("p.d.t")
+    else:
+        assert bq.column_costs("p.d.t")["receipt"]["calls"] == 3
+    make.assert_called_once()
+    client.close.assert_called_once()
+    client.query.side_effect = None
+    client.query.return_value = query_job(5)
+    bq.dry_run("SELECT 1")
+    assert make.call_count == 2 and client.close.call_count == 2
+
+
+def test_harvest_normalizes_before_deduplication_and_closes_on_invalid_input(monkeypatch):
+    c = fake_client(monkeypatch)
+    bq.harvest(["d", "p.d", "123.d"], include_preview_rows=True)
+    c.list_tables.assert_called_once_with("p.d")
+    c.list_rows.assert_called_once()
+    c.close.assert_called_once()
+    c.reset_mock()
+    with pytest.raises(SoundingError):
+        bq.harvest(["p.d", "bad.extra.parts"])
+    c.get_dataset.assert_not_called()
+    c.close.assert_called_once()

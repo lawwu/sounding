@@ -187,3 +187,117 @@ def test_describe_says_when_the_table_was_harvested(seed, monkeypatch, capsys):
     seed()
     code, out = run(monkeypatch, capsys, "describe", "p.d.t")
     assert code == 0 and json.loads(out.out)["harvested_at"].endswith("+00:00")
+
+
+def test_direct_harvest_reports_exclusions_and_partial_coverage(monkeypatch, capsys):
+    seen = []
+    def harvest(datasets, progress, **options):
+        seen.append((datasets, options))
+        return bq.free_api_receipt("tables.get") | {
+            "coverage": {"p.d": {"status": "partial", "warnings": ["Row samples were unavailable."]}}}
+    monkeypatch.setattr(bq, "harvest", harvest)
+    code, out = run(monkeypatch, capsys, "harvest", "p.d", "p._hidden", "_other", "--include-preview-rows")
+    assert code == 0 and seen == [(["p.d"], {"include_preview_rows": True})]
+    assert "p._hidden" in out.err and "_other" in out.err
+    assert "p.d: Row samples were unavailable." in out.err
+    code, out = run(monkeypatch, capsys, "harvest", "p._hidden")
+    assert code == 0 and len(seen) == 1 and "--include-hidden" in out.err
+    code, out = run(monkeypatch, capsys, "harvest", "p._hidden", "_other", "--include-hidden")
+    assert code == 0 and seen[-1] == (["p._hidden", "_other"], {})
+
+
+def test_scan_rejection_returns_failure_json_and_preview_receipt(monkeypatch, capsys):
+    from google.api_core.exceptions import Forbidden
+    from test_workload import monitor_client
+    c, preview, _ = monitor_client(monkeypatch)
+    c.query.side_effect = [preview, Forbidden("private denial")]
+    code, out = run(monkeypatch, capsys, "query-opportunities", "--location", "EU", "--allow-billed")
+    assert code == 2
+    report = json.loads(out.out)
+    assert report["status"] == "failed" and report["preview_receipt"]["free"]
+    assert "private denial" not in out.out and c.query.call_count == 2
+
+
+@pytest.mark.parametrize("during", ["submission", "result"])
+def test_interrupted_scan_returns_json_and_saves_job_identity(monkeypatch, capsys, during):
+    from test_workload import monitor_client
+    from sounding import catalog
+    c, preview, paid = monitor_client(monkeypatch)
+    if during == "submission":
+        c.query.side_effect = [preview, KeyboardInterrupt()]
+    else:
+        paid.result.side_effect = KeyboardInterrupt()
+    code, out = run(monkeypatch, capsys, "query-opportunities", "--location", "EU", "--allow-billed")
+    assert code == 2 and c.query.call_count == 2
+    report = json.loads(out.out)
+    assert report["status"] == "failed" and "interrupted" in report["error"]
+    receipt = report["receipt"]
+    assert receipt["requested_job_id"] == c.query.call_args.kwargs["job_id"]
+    if during == "submission":
+        assert receipt["submission"] == "unknown" and receipt["job_id"] is None
+    else:
+        assert receipt["submission"] == "submitted" and receipt["job_id"] == "scan"
+        assert receipt["billed_bytes"] == 10 * 1024**2
+    with catalog.connect() as con:
+        assert catalog.workload_report(con) == report
+
+
+def test_qualified_include_hidden_remains_tracked_and_resumable(monkeypatch, capsys):
+    def harvest(datasets, progress):
+        assert datasets == ["p._hidden"]
+        return {"coverage": {"p._hidden": {"status": "partial", "warnings": ["Sample unavailable."]}}}
+    monkeypatch.setattr(bq, "harvest", harvest)
+    args = ("harvest", "p._hidden", "--include-hidden")
+    code, out = run(monkeypatch, capsys, *args)
+    saved = json.loads(out.out)
+    assert code == 2 and saved["status"] == "partial"
+    assert saved["datasets"][0]["message"] == "Sample unavailable."
+    monkeypatch.setattr(bq, "harvest", lambda *args: {})
+    code, out = run(monkeypatch, capsys, *args, "--resume")
+    assert code == 0 and json.loads(out.out)["id"] == saved["id"]
+
+
+def test_export_retains_selected_snapshots_across_refresh(seed, monkeypatch, capsys):
+    from contextlib import contextmanager
+    from sounding import catalog
+    from conftest import column_row
+    first = seed([table_row("p.d." + name) for name in "abc"],
+                 [column_row("original", "p.d." + name) for name in "abc"])
+    monkeypatch.setattr(catalog, "EXPORT_PAGE", 1)
+    original = catalog.connect
+    reads = 0
+
+    @contextmanager
+    def interleave(**kwargs):
+        nonlocal reads
+        with original(**kwargs) as db:
+            yield db
+        if not kwargs.get("write"):
+            reads += 1
+            if reads == 2:
+                seed([table_row("p.d." + name) for name in "abz"], [])
+
+    monkeypatch.setattr(catalog, "connect", interleave)
+    code, out = run(monkeypatch, capsys, "export")
+    tables = [json.loads(line) for line in out.out.splitlines()]
+    assert code == 0 and out.err.strip() == f"{len(tables)} tables"
+    assert [t["fqn"] for t in tables] == ["p.d.a", "p.d.b", "p.d.c"]
+    assert all(t["snapshot_id"] == first and t["columns"][0]["path"] == "original" for t in tables)
+
+
+def test_show_reports_name_only_scope_even_on_a_miss(seed, monkeypatch, capsys):
+    seed([table_row(metadata_level="inventory")], [])
+    code, out = run(monkeypatch, capsys, "show", "not-found")
+    assert code == 0 and not out.out and "1 table searched by name only" in out.err
+    code, out = run(monkeypatch, capsys, "routines", "not-found")
+    assert code == 0 and not out.out and "searched by name only" not in out.err
+    assert "Routine coverage unknown for 1 dataset" in out.err
+
+
+def test_saved_query_reports_are_listed_locally(monkeypatch, capsys):
+    from sounding import catalog
+    saved = catalog.save_workload_report({"project": "p", "location": "EU", "scope": "project"})
+    code, out = run(monkeypatch, capsys, "query-reports", "--project", "p", "--scope", "project")
+    assert code == 0 and json.loads(out.out)["items"][0]["report_id"] == saved["report_id"]
+    code, out = run(monkeypatch, capsys, "query-reports", "--location", "US")
+    assert code == 0 and not json.loads(out.out)["items"]

@@ -24,7 +24,7 @@ def identifier(value: str, name: str) -> str:
     return value
 
 
-def validate(location, project, hours, scope, rank_by, limit, max_bytes_billed,
+def validate(*, location, project, hours, scope, rank_by, limit, max_bytes_billed,
              min_billed_bytes, min_slot_ms, allow_billed):
     identifier(location, "location")
     if project is not None:

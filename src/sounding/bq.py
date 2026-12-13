@@ -14,12 +14,15 @@ import json
 import math
 import hashlib
 import os
+import re
 import sys
 import threading
+import uuid
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
-from google.api_core.exceptions import Forbidden, NotFound, GoogleAPIError, TooManyRequests
+from google.api_core.exceptions import BadRequest, Forbidden, NotFound, GoogleAPIError, TooManyRequests
 from google.auth.exceptions import GoogleAuthError
 from google.cloud import bigquery
 from requests.exceptions import RequestException
@@ -28,7 +31,7 @@ from . import catalog, workload, recommendations
 from .progress import Quiet
 from .errors import SoundingError, integer, text, public_error
 from .source import (PRICING_DOC, STORAGE_FIELDS, TABLE_DROP, _int, _iso, _ms, _partitioning, _ref,  # noqa: F401
-                     flatten, free_api_receipt, sql_type, table_record)
+                     flatten, free_api_receipt, slot_ms, sql_type, table_record)
 
 JOB_PROJECT = os.environ.get("SOUNDING_JOB_PROJECT")
 GET_TABLE_WORKERS = 16  # concurrent tables.get / routines.get calls within one dataset
@@ -47,6 +50,41 @@ def client() -> bigquery.Client:
     return bigquery.Client(project=JOB_PROJECT)
 
 
+def dataset_reference(dataset: str, default_project: str | None = None) -> bigquery.DatasetReference:
+    text(dataset, "dataset", 1300)
+    try:
+        ref = bigquery.DatasetReference.from_string(dataset, default_project=default_project)
+    except ValueError as error:
+        raise SoundingError("Use a fully qualified dataset: project.dataset.") from error
+    if not ref.project or not re.fullmatch(r"[A-Za-z0-9_]{1,1024}", ref.dataset_id):
+        raise SoundingError("Dataset names must contain only letters, digits and underscores.")
+    return ref
+
+
+def project_identity(requested: str, resolved: str) -> str:
+    """BigQuery may return a canonical project ID for a requested project number."""
+    workload.identifier(resolved, "project")
+    if resolved != requested and (not requested.isdecimal() or resolved.isdecimal()):
+        raise SoundingError("Discovery returned a dataset outside the selected project.")
+    return resolved
+
+
+def _canonical_dataset(ref, resource):
+    if not ref.project.isdecimal():
+        return ref
+    identity = resource["datasetReference"]
+    if identity["datasetId"] != ref.dataset_id:
+        raise SoundingError("The returned dataset does not match the selected dataset.")
+    return bigquery.DatasetReference(project_identity(ref.project, identity["projectId"]), ref.dataset_id)
+
+
+def dataset_project(dataset: str) -> str:
+    """Resolve an explicit numeric target before matching project-qualified filters."""
+    ref = dataset_reference(dataset)
+    with closing(client()) as c:
+        return _canonical_dataset(ref, c.get_dataset(ref, timeout=30).to_api_repr()).project
+
+
 def project_datasets(project: str, *, include_hidden=False) -> dict:
     """Discover accessible datasets; hidden names require explicit inclusion."""
     workload.identifier(project, "project")
@@ -55,7 +93,7 @@ def project_datasets(project: str, *, include_hidden=False) -> dict:
     try:
         for page in c.list_datasets(project=project, page_size=1000, timeout=30, include_all=include_hidden).pages:
             unreachable.update((page._raw_page or {}).get("unreachable", []))
-            datasets.extend(f"{d.project}.{d.dataset_id}" for d in page)
+            datasets.extend(f"{project_identity(project, d.project)}.{d.dataset_id}" for d in page)
     finally:
         c.close()
     return {"datasets": sorted(set(datasets)), "unreachable": sorted(unreachable),
@@ -160,22 +198,29 @@ def harvest(datasets: list[str], progress: Quiet | None = None, *, include_previ
     # Fail early on unsupported catalogs, but release the connection before network I/O.
     with catalog.connect():
         pass
-    c = client()
-    refs = []
-    for raw_ds in datasets:  # validate every name before any network call
-        text(raw_ds, "dataset")
-        try:
-            refs.append(bigquery.DatasetReference.from_string(raw_ds, default_project=c.project))
-        except ValueError as error:
-            raise SoundingError("Dataset must be dataset or project.dataset.") from error
+    with closing(progress), closing(client()) as c:
+        return _harvest(c, datasets, progress, include_preview_rows)
+
+
+def _harvest(c: bigquery.Client, datasets, progress, include_preview_rows):
+    # Validate and deduplicate aliases before any network call.
+    refs = list(dict.fromkeys(dataset_reference(ds, c.project) for ds in datasets))
     counts = {"datasets.get": 0, "tables.get": 0, "routines.get": 0, "models.get": 0}
     coverage = {}
     counts_lock = threading.Lock()
+    claimed = set()
     progress.add(len(refs))  # one unit per dataset's list calls; tables and routines add theirs
 
     def crawl(ref) -> None:
-        ds = str(ref)
         dataset_resource = c.get_dataset(ref).to_api_repr()
+        ref = _canonical_dataset(ref, dataset_resource)
+        ds = str(ref)
+        with counts_lock:
+            counts["datasets.get"] += 1
+            if ds in claimed:
+                progress.advance()
+                return
+            claimed.add(ds)
         table_refs = [i.reference for i in c.list_tables(ds)]
         progress.add(len(table_refs))
         with ThreadPoolExecutor(GET_TABLE_WORKERS) as pool:
@@ -237,25 +282,14 @@ def harvest(datasets: list[str], progress: Quiet | None = None, *, include_previ
             col_rows += columns
         routine_rows = [routine_record(r.to_api_repr(), ds) for r in routines]
         dataset_row = dataset_record(dataset_resource, ds, routines_status) | {"models_status": models_status, "models_message": models_message}
-        sid = catalog.save_snapshot(ds, table_rows, col_rows, dataset_row, routine_rows, model_rows)
-        progress.advance()  # Metadata is browseable before sample downloads finish.
-        def get_sample(table):
-            try:
-                sample = table_sample(c, table)
-                fqn = _ref(table.to_api_repr()["tableReference"])
-                catalog.save_sample(fqn, sid, sample)
-                return sample
-            except Exception as error:
-                logging.warning("Sample import failed (%s)", type(error).__name__)
-                return {"preview_status": "unavailable"}
-            finally:
-                progress.advance()
-        sample_rows = []
-        if include_preview_rows:
-            progress.add(len(fetched))
-            with ThreadPoolExecutor(GET_TABLE_WORKERS) as pool:
-                sample_rows = list(pool.map(get_sample, fetched))
         warnings = []
+        pending = [(t, row["fqn"]) for t, row in zip(fetched, table_rows) if row["preview_status"] == "pending"]
+        with ExitStack() as owner:
+            sid = catalog.save_snapshot(ds, table_rows, col_rows, dataset_row, routine_rows, model_rows,
+                                        sample_owner=owner if pending else None)
+            progress.advance()  # Metadata is browseable before sample downloads finish.
+            if pending:
+                warnings.extend(_download_samples(c, sid, pending, progress))
         if models_status != "harvested":
             warnings.append(models_message)
         if routines_status != "harvested":
@@ -263,9 +297,6 @@ def harvest(datasets: list[str], progress: Quiet | None = None, *, include_previ
         denied_policies = sum(p["row_access_policies_status"] not in ("harvested", "not_applicable") for p in policy_rows)
         if denied_policies:
             warnings.append(f"Row-access policy metadata was unavailable for {denied_policies} table(s).")
-        denied_samples = sum(p["preview_status"] not in ("harvested", "not_applicable") for p in sample_rows)
-        if denied_samples:
-            warnings.append(f"Row samples were unavailable for {denied_samples} table(s).")
         progress.add()
         try:
             if dataset_resource.get("location"):
@@ -283,7 +314,6 @@ def harvest(datasets: list[str], progress: Quiet | None = None, *, include_previ
         extra = f", {len(routine_rows)} routines" if routines_status == "harvested" else ", routines denied"
         progress.log(f"{ds}: {len(fetched)} tables, {len(col_rows)} column paths{extra}, {len(model_rows)} models (snapshot {sid})")
         with counts_lock:
-            counts["datasets.get"] += 1
             counts["tables.get"] += len(fetched)
             counts["routines.get"] += len(routines)
             counts["models.get"] += len(model_rows)
@@ -298,8 +328,6 @@ def harvest(datasets: list[str], progress: Quiet | None = None, *, include_previ
             except Exception as error:
                 errors.append(error)
                 progress.log(f"{ds}: failed ({type(error).__name__}); its previous snapshot stays current")
-    progress.close()
-    c.close()
     if errors:
         raise errors[0]
     receipt = free_api_receipt("datasets.get", "tables.list", "tables.get", "routines.list", "routines.get",
@@ -308,6 +336,39 @@ def harvest(datasets: list[str], progress: Quiet | None = None, *, include_previ
     receipt["source"] += " Recommender API reads are free (https://cloud.google.com/recommender/pricing); daily cached results may be reused."
     return receipt | {"get_calls": counts, "coverage": coverage}
 
+
+
+def _download_samples(c, sid, pending, progress):
+    def download(item):
+        table, fqn = item
+        try:
+            sample = table_sample(c, table)
+            if not catalog.save_sample(fqn, sid, sample, pending_only=True):
+                return "superseded"
+            return sample["preview_status"]
+        except Exception as error:
+            logging.warning("Sample import failed (%s)", type(error).__name__)
+            return "failed"
+        finally:
+            progress.advance()
+
+    progress.add(len(pending))
+    with ThreadPoolExecutor(GET_TABLE_WORKERS) as pool:
+        results = list(pool.map(download, pending))
+    warnings = []
+    unavailable = sum(status not in ("harvested", "superseded") for status in results)
+    if unavailable:
+        warnings.append(f"Row samples were unavailable for {unavailable} table(s).")
+    if "superseded" in results:
+        warnings.append("Some samples were skipped because newer data was already published.")
+    if "failed" in results:
+        warnings.append(f"Could not process or save {results.count('failed')} row sample(s).")
+        try:
+            catalog.fail_pending_samples(sid)
+        except Exception as error:
+            logging.warning("Sample status update failed (%s)", type(error).__name__)
+            warnings.append("The final sample status could not be saved. Reload the table to retry.")
+    return warnings
 
 
 INVENTORY_FIELDS = "tableReference,type,numRows,numBytes,creationTime,lastModifiedTime,location,expirationTime"
@@ -322,9 +383,11 @@ def harvest_inventory(datasets, progress=None):
     coverage, calls = {}, 0
     try:
         for dataset in datasets:
-            ref = bigquery.DatasetReference.from_string(dataset, default_project=c.project)
-            ds = str(ref)
+            ref = dataset_reference(dataset, c.project)
             resource = c.get_dataset(ref).to_api_repr()
+            ds = str(_canonical_dataset(ref, resource))
+            if ds in coverage:
+                continue
             refs = [i.reference for i in c.list_tables(ds)]
             progress.add(len(refs) + 1)
             def get(r):
@@ -408,11 +471,37 @@ def combine_receipts(receipts: list[dict]) -> dict:
             "source": "BigQuery's response to each dry run"}
 
 
+_column_worker = threading.local()
+
+
+@contextmanager
+def _column_pool():
+    """A dedicated pool shares one lazy client for just this batch of dry runs."""
+    with ExitStack() as resources:
+        lock = threading.Lock()
+        shared = None
+
+        def batch_client():
+            nonlocal shared
+            with lock:
+                if shared is None:
+                    shared = resources.enter_context(closing(client()))
+                return shared
+
+        def initialize():
+            _column_worker.connect = batch_client
+
+        with ThreadPoolExecutor(DRY_RUN_WORKERS, initializer=initialize) as pool:
+            yield pool  # workers finish before the shared client closes
+
+
 def dry_run(sql: str) -> dict:
     text(sql, "sql", MAX_SQL_LENGTH)
     # Every statement, INFORMATION_SCHEMA included, is submitted only as a dry run, which
     # BigQuery never bills or executes; test_every_query_is_serialized_as_a_dry_run guards it.
-    job = client().query(sql, job_config=bigquery.QueryJobConfig(dry_run=True, use_query_cache=False))
+    connect = getattr(_column_worker, "connect", None)
+    with (nullcontext(connect()) if connect else closing(client())) as c:
+        job = c.query(sql, job_config=bigquery.QueryJobConfig(dry_run=True, use_query_cache=False))
     receipt = dry_run_receipt(job)
     reported = job.total_bytes_processed
     stats = job._properties.get("statistics", {}).get("query", {})
@@ -446,7 +535,8 @@ def dry_run(sql: str) -> dict:
             "usd_on_demand": price["max"] if price and price["min"] == price["max"] else None,
             "usd_on_demand_range": price, "price_basis": PRICE_BASIS,
             "referenced_tables": refs, "referenced_tables_complete": complete_refs and reliable,
-            "warnings": warnings, "source": "dry run (free; never executes SQL)", "receipt": receipt}
+            "warnings": warnings, "receipt": receipt,
+            "source": "dry run (free; never executes SQL)" if receipt["free"] else "dry run requested (free status unconfirmed)"}
 
 
 def _accuracy(stats: dict) -> str | None:
@@ -506,26 +596,39 @@ def column_costs(fqn: str, progress: Quiet | None = None) -> dict:
         return col, result
 
     targets = cols + ([partition_col] if partition_col is not None and partition_col not in cols else [])
-    with ThreadPoolExecutor(DRY_RUN_WORKERS) as pool:  # map keeps column order; the first failure is raised
-        runs = list(pool.map(cost, targets))
-    progress.close()
-    measured = dict((col, r["bytes"]) for col, r in runs)
+    try:
+        with _column_pool() as pool:
+            runs = list(pool.map(cost, targets))
+    finally:
+        progress.close()
+    # The catalog stores point measurements only. A difference of upper bounds
+    # does not even bound the column's scan size.
+    measured = {col: r["bytes"] if r.get("estimate_status") == "estimated" else None
+                for col, r in runs}
     base = measured.get(partition_col) if partition_col else 0
-    out = [(col, measured[col] if col == partition_col or measured[col] is None or base is None
-            else max(measured[col] - base, 0)) for col in cols]
-    if partition_col and base is None:
-        out = [(col, None if col != partition_col else b) for col, b in out]
+    out = []
+    for col in cols:
+        size = measured[col]
+        if col != partition_col:
+            size = size - base if size is not None and base is not None and size >= base else None
+        out.append((col, size))
+    if any(size is None for _, size in out):
+        warnings.append("Unknown column costs lack a precise estimate or a consistent partition baseline. "
+                        "Upper bounds are not saved as measurements.")
     with catalog.connect(write=True) as con:
         catalog.describe(con, fqn)  # Preserve the missing-table error if it disappeared.
         if catalog.metadata_revision(con, fqn) != revision:
             raise SoundingError("The catalog changed while estimating columns. Retry against the current table metadata.")
         con.execute("BEGIN")
         try:
-            for col, size in out:
-                table_id = con.execute("SELECT table_snapshot_id FROM tables WHERE snapshot_id=? AND fqn=?", [table["snapshot_id"], fqn]).fetchone()[0]
-                con.execute("DELETE FROM column_measurements WHERE table_snapshot_id=? AND path=?", [table_id, col])
-                if size is not None:
-                    con.execute("INSERT INTO column_measurements VALUES (?, ?, ?)", [table_id, col, size])
+            table_id = con.execute("SELECT table_snapshot_id FROM tables WHERE snapshot_id=? AND fqn=?",
+                                   [table["snapshot_id"], fqn]).fetchone()[0]
+            if out:
+                con.execute("DELETE FROM column_measurements WHERE table_snapshot_id=? AND path IN (SELECT unnest(?))",
+                            [table_id, cols])
+                con.execute("""INSERT INTO column_measurements
+                    SELECT ?, path, size FROM (SELECT unnest(?) AS path, unnest(?::BIGINT[]) AS size)
+                    WHERE size IS NOT NULL""", [table_id, cols, [size for _, size in out]])
             con.execute("COMMIT")
         except BaseException:
             con.execute("ROLLBACK")
@@ -588,12 +691,23 @@ def refresh_sample(fqn):
 def preview(fqn: str, n: int = 5) -> dict:
     text(fqn, "table")
     integer(n, "n", 1, 50)
-    c = client()
-    table = c.get_table(fqn)
-    if table.table_type not in ("TABLE", "SNAPSHOT"):
-        raise SoundingError("Preview supports native tables and snapshots only, not views or external tables.")
-    rows = [_json_value(dict(row.items())) for row in c.list_rows(table, max_results=n)]
+    with closing(client()) as c:
+        table = c.get_table(fqn)
+        if table.table_type not in ("TABLE", "SNAPSHOT"):
+            raise SoundingError("Preview supports native tables and snapshots only, not views or external tables.")
+        rows = [_json_value(dict(row.items())) for row in c.list_rows(table, max_results=n)]
     return {"rows": rows, "receipt": free_api_receipt("tables.get", "tabledata.list")}
+
+
+def _recent_jobs(c, since, until, **options):
+    """Keep page coverage even when a region returned no visible jobs."""
+    jobs, unreachable = [], set()
+    pages = c.list_jobs(min_creation_time=since, max_creation_time=until,
+                        max_results=COST_REPORT_MAX_JOBS + 1, page_size=100, timeout=30, **options).pages
+    for page in pages:
+        unreachable.update((page._raw_page or {}).get("unreachable") or [])
+        jobs.extend(page)
+    return jobs[:COST_REPORT_MAX_JOBS], sorted(unreachable), len(jobs) > COST_REPORT_MAX_JOBS
 
 
 def cost_report(hours: int = 24) -> dict:
@@ -604,16 +718,12 @@ def cost_report(hours: int = 24) -> dict:
     with its own statistics.query.totalBytesBilled. Billing reports remain the final word.
     """
     integer(hours, "hours", 1, COST_REPORT_MAX_HOURS)
-    c = client()
     now = dt.datetime.now(dt.UTC)
     since = now - dt.timedelta(hours=hours)
-    try:
-        jobs = list(c.list_jobs(min_creation_time=since, max_results=COST_REPORT_MAX_JOBS + 1))
-    finally:
-        c.close()
-    truncated = len(jobs) > COST_REPORT_MAX_JOBS
+    with closing(client()) as c:
+        jobs, unreachable, truncated = _recent_jobs(c, since, now)
     rows: list[dict] = []
-    for job in jobs[:COST_REPORT_MAX_JOBS]:
+    for job in jobs:
         stats = job._properties.get("statistics", {})
         query = stats.get("query", {})
         billed = query.get("totalBytesBilled")
@@ -626,7 +736,7 @@ def cost_report(hours: int = 24) -> dict:
                      "query_key": group_key, "parent_job_id": stats.get("parentJobId"),
                      "created": _iso(job.created), "statement_type": query.get("statementType"),
                      "billed_bytes": None if billed is None else int(billed),
-                     "cache_hit": query.get("cacheHit"), "slot_ms": _int(stats.get("totalSlotMs")),
+                     "cache_hit": query.get("cacheHit"), "slot_ms": slot_ms(stats),
                      "usd_on_demand": None if billed is None else catalog.usd(int(billed))})
     query_rows = [r for r in rows if r["type"] == "query" and not r["parent_job_id"]]
     groups: dict[str, dict] = {}
@@ -646,11 +756,15 @@ def cost_report(hours: int = 24) -> dict:
     for group in ranked:
         group["usd_on_demand"] = catalog.usd(group["known_billed_bytes"]) if not group["unknown_billed"] else None
     unknown = [r for r in query_rows if r["billed_bytes"] is None]
-    billed_total = None if unknown else sum(r["billed_bytes"] for r in query_rows)
+    complete = not (truncated or unreachable or unknown)
+    known_billed = sum(r["billed_bytes"] for r in query_rows if r["billed_bytes"] is not None)
+    billed_total = known_billed if complete else None
     warnings = []
     warnings.append("Query groups match exact SQL and execution context; different literals or formatting remain separate. Missing SQL stays ungrouped. Rankings cover only scanned jobs for this identity and job project; child jobs are excluded from totals to avoid double counting scripts.")
     if truncated:
         warnings.append(f"More than {COST_REPORT_MAX_JOBS} jobs; only the newest are listed. Use a shorter window.")
+    if unreachable:
+        warnings.append("Usage is unknown in unreachable locations: " + ", ".join(unreachable))
     if unknown:
         warnings.append("Some query jobs have no billed bytes yet (still running or failed early); the total is unknown.")
     if any(r["type"] != "query" for r in rows):
@@ -659,6 +773,8 @@ def cost_report(hours: int = 24) -> dict:
         warnings.append("Under capacity (slot) pricing, cost follows slot usage, not billed bytes.")
     return {"project": c.project, "since": since.isoformat(), "until": now.isoformat(), "hours": hours,
             "job_count": len(rows), "query_jobs": len(query_rows), "billed_bytes": billed_total,
+            "complete": complete, "unreachable": unreachable, "missing_billed_jobs": len(unknown),
+            "known_billed_bytes": known_billed, "known_billed_jobs": len(query_rows) - len(unknown),
             "usd_on_demand": None if billed_total is None else catalog.usd(billed_total),
             "price_basis": PRICE_BASIS, "jobs": rows, "query_groups": ranked, "truncated": truncated, "warnings": warnings,
             "source": "BigQuery jobs.list (free) for jobs your identity ran in this project. Dry runs, "
@@ -686,22 +802,14 @@ def table_queries(table: str, days: int = 30, *, project: str | None = None,
         workload.identifier(project, "project")
     if scope not in ("user", "project") or rank_by not in ("billed_bytes", "slot_ms"):
         raise SoundingError("Choose user or project scope, and billed_bytes or slot_ms ranking.")
-    c = client()
-    project = project or c.project
     now = dt.datetime.now(dt.UTC)
     since = now - dt.timedelta(days=days)
-    jobs, unreachable = [], set()
-    try:
-        pages = c.list_jobs(project=project, all_users=scope == "project", state_filter="done",
-                            min_creation_time=since, max_creation_time=now,
-                            max_results=COST_REPORT_MAX_JOBS + 1, page_size=100, timeout=30).pages
-        for page in pages:
-            unreachable.update((page._raw_page or {}).get("unreachable", []))
-            jobs.extend(page)
-    finally:
-        c.close()
+    with closing(client()) as c:
+        project = project or c.project
+        jobs, unreachable, truncated = _recent_jobs(c, since, now, project=project,
+                                                    all_users=scope == "project", state_filter="done")
     rows, missing_references, scripts = [], 0, 0
-    for job in jobs[:COST_REPORT_MAX_JOBS]:
+    for job in jobs:
         props = job._properties
         if job.job_type != "query" or (props.get("status") or {}).get("errorResult"):
             continue
@@ -719,10 +827,9 @@ def table_queries(table: str, days: int = 30, *, project: str | None = None,
                      "created": _iso(job.created), "statement_type": query.get("statementType"),
                      "billed_bytes": _int(query.get("totalBytesBilled")),
                      "processed_bytes": _int(query.get("totalBytesProcessed")),
-                     "slot_ms": _int(query.get("totalSlotMs", stats.get("totalSlotMs"))),
+                     "slot_ms": slot_ms(stats),
                      "cache_hit": query.get("cacheHit"), "referenced_tables": [_ref(r) for r in refs]})
     rows.sort(key=lambda r: (r[rank_by] is not None, r[rank_by] or 0, r["created"] or ""), reverse=True)
-    truncated = len(jobs) > COST_REPORT_MAX_JOBS
     warnings = ["Ranks individual executions by whole-job totals, not the portion attributable to this table.",
                 "Only top-level jobs with a reported table/view reference are matched. Script children and jobs in other projects are not searched; references can be incomplete."]
     if truncated:
@@ -733,10 +840,29 @@ def table_queries(table: str, days: int = 30, *, project: str | None = None,
         warnings.append("Google could not reach these locations: " + ", ".join(sorted(unreachable)))
     return {"table": table, "project": project, "scope": scope, "days": days,
             "since": since.isoformat(), "until": now.isoformat(), "rank_by": rank_by,
-            "jobs_scanned": min(len(jobs), COST_REPORT_MAX_JOBS), "matching_jobs": len(rows),
+            "jobs_scanned": len(jobs), "matching_jobs": len(rows), "unreachable": unreachable,
             "jobs": rows[:limit], "truncated": truncated, "results_limited": len(rows) > limit,
             "missing_references": missing_references, "scripts_excluded": scripts,
             "warnings": warnings, "receipt": free_api_receipt("jobs.list")}
+
+
+@contextmanager
+def _scan_client(warnings):
+    c = client()
+    try:
+        yield c
+    finally:
+        try:
+            c.close()
+        except (Exception, KeyboardInterrupt):
+            # A transport cleanup error cannot invalidate a job or its receipt.
+            warnings.append("The BigQuery client could not close cleanly. Keep the receipt for this attempt.")
+
+
+def _scan_error(error):
+    if isinstance(error, KeyboardInterrupt):
+        return "Scan interrupted. This does not cancel a submitted job."
+    return public_error(error)[0]
 
 
 def query_opportunities(location: str, *, project: str | None = None, hours: int = 168,
@@ -750,101 +876,143 @@ def query_opportunities(location: str, *, project: str | None = None, hours: int
     Fixed SQL only. No job retries, business-query execution, or automatic widening
     of the time window, region, permissions or byte budget.
     """
-    workload.validate(location, project, hours, scope, rank_by, limit, max_bytes_billed,
-                      min_billed_bytes, min_slot_ms, allow_billed)
+    workload.validate(location=location, project=project, hours=hours, scope=scope, rank_by=rank_by,
+                      limit=limit, max_bytes_billed=max_bytes_billed, min_billed_bytes=min_billed_bytes,
+                      min_slot_ms=min_slot_ms, allow_billed=allow_billed)
     # Check the catalog before spending, and release its lock before network I/O.
     if allow_billed:
         with catalog.connect():
             pass
-    c = client()
-    project = workload.identifier(project if project is not None else c.project, "project")
-    until = dt.datetime.now(dt.UTC)
-    since = until - dt.timedelta(hours=hours)
-    sql = workload.query_sql(project, location, scope, rank_by)
-    parameters = [bigquery.ScalarQueryParameter(name, kind, value) for name, kind, value in (
-        ("since", "TIMESTAMP", since), ("until", "TIMESTAMP", until),
-        ("min_billed_bytes", "INT64", min_billed_bytes), ("min_slot_ms", "INT64", min_slot_ms),
-        ("limit", "INT64", limit))]
-    config = bigquery.QueryJobConfig(
-        dry_run=True, use_legacy_sql=False, use_query_cache=False,
-        maximum_bytes_billed=max_bytes_billed, query_parameters=parameters,
-        labels={"sounding_action": "query_opportunities"})
-    preview = c.query(sql, job_config=config, location=location, job_retry=None)
-    receipt = dry_run_receipt(preview)
-    reported = preview.total_bytes_processed
-    accuracy = _accuracy(preview._properties.get("statistics", {}).get("query", {}))
-    estimated = reported if reported and reported > 0 and accuracy in ("PRECISE", "UPPER_BOUND") else None
-    warnings = [
-        "INFORMATION_SCHEMA scans are uncached and may be billed (10 MB minimum on demand).",
-        "The byte cap limits on-demand scan charges; it is not a capacity/slot spending cap.",
-        "Candidates are successful, non-cached query jobs created in this window and location; script parents and Sounding scans are excluded.",
-        "Rankings use known totals, which can be incomplete. High usage and repeated queries are leads, not proof of waste or guaranteed savings.",
-        "Normalized hashes group query templates, not identical results; they may change with underlying schemas or views.",
-        "Dollar figures are US on-demand scan equivalents, not invoices; external services and model-training charges are not estimated.",
-    ]
-    if estimated is None:
-        warnings.append("The dry-run estimate is unknown; zero or missing bytes do not mean execution is free. The execution byte cap still applies.")
-    if not receipt["free"]:
-        warnings.append("The preview response did not confirm a free dry run; execution is blocked.")
-    over_budget = reported is not None and reported > max_bytes_billed
-    if over_budget:
-        warnings.append("The dry-run bytes exceed the cap. Shorten the window or explicitly increase the cap.")
-    result = {"status": "preview", "project": project, "job_project": c.project,
-              "location": location, "scope": scope, "since": since.isoformat(),
-              "until": until.isoformat(), "hours": hours, "rank_by": rank_by, "limit": limit,
-              "thresholds": {"min_billed_bytes": min_billed_bytes, "min_slot_ms": min_slot_ms},
-              "max_bytes_billed": max_bytes_billed,
-              "max_scan_usd_on_demand": catalog.usd(max_bytes_billed),
-              "reported_bytes": reported, "estimated_bytes": estimated,
-              "estimate_status": ("upper_bound" if accuracy == "UPPER_BOUND" else "estimated") if estimated else "unknown",
-              "within_byte_cap": not over_budget if estimated is not None else None,
-              "price_basis": PRICE_BASIS, "sql": sql, "warnings": warnings, "receipt": receipt}
-    if not allow_billed:
-        return result
-    if not receipt["free"] or over_budget:
-        result["status"] = "blocked"
-        return result
-    # Create a fresh config; do not mutate the one sent to the dry run.
-    execution_config = bigquery.QueryJobConfig.from_api_repr(config.to_api_repr())
-    assert isinstance(execution_config, bigquery.QueryJobConfig)
-    execution_config.dry_run = False
-    execution_config.job_timeout_ms = 60_000  # best effort, not a hard slot budget
-    job = c.query(sql, job_config=execution_config, location=location, job_retry=None)
-    execution_error = None
-    try:
-        rows = [_json_value(row) for row in job.result()]
-    except Exception as error:
-        # Keep the job identity and any available billing evidence after submission.
-        # The operator can inspect it without paying for another scan.
-        rows = []
-        execution_error = public_error(error)[0]
-    stats = job._properties.get("statistics", {}).get("query", {})
-    billed = _int(stats.get("totalBytesBilled"))
-    result.update(status="failed" if execution_error else "complete", preview_receipt=receipt,
-                  opportunities=[workload.opportunity(row) for row in rows],
-                  total_candidates=None if execution_error else (rows[0]["total_candidates"] if rows else 0),
-                  truncated=bool(rows and rows[0]["total_candidates"] > len(rows)),
-                  receipt={"call": "jobs.insert (INFORMATION_SCHEMA query)", "free": False,
-                           "job_id": job.job_id, "job_project": job.project, "location": job.location,
-                           "billed_bytes": billed, "processed_bytes": _int(stats.get("totalBytesProcessed")),
-                           "slot_ms": _int(stats.get("totalSlotMs")),
-                           "usd_on_demand_equivalent": catalog.usd(billed),
-                           "maximum_bytes_billed": max_bytes_billed,
-                           "state": job.state,
-                           "source": "BigQuery job statistics; a metadata query was submitted."})
-    if execution_error:
-        result["error"] = execution_error
-        warnings.append("The metadata query did not return a complete result. Inspect the receipt's job ID for status and billing; no replacement job was submitted.")
-    elif not rows:
-        warnings.append("No candidates in this scope. Check location, identity, window and thresholds; this does not establish zero project usage.")
+    warnings = []
+    with _scan_client(warnings) as c:
+        project = workload.identifier(project if project is not None else c.project, "project")
+        until = dt.datetime.now(dt.UTC)
+        since = until - dt.timedelta(hours=hours)
+        sql = workload.query_sql(project, location, scope, rank_by)
+        parameters = [bigquery.ScalarQueryParameter(name, kind, value) for name, kind, value in (
+            ("since", "TIMESTAMP", since), ("until", "TIMESTAMP", until),
+            ("min_billed_bytes", "INT64", min_billed_bytes), ("min_slot_ms", "INT64", min_slot_ms),
+            ("limit", "INT64", limit))]
+        config = bigquery.QueryJobConfig(
+            dry_run=True, use_legacy_sql=False, use_query_cache=False,
+            maximum_bytes_billed=max_bytes_billed, query_parameters=parameters,
+            labels={"sounding_action": "query_opportunities"})
+        try:
+            preview = c.query(sql, job_config=config, location=location, job_retry=None)
+            receipt = dry_run_receipt(preview)
+            reported = preview.total_bytes_processed
+            accuracy = _accuracy(preview._properties.get("statistics", {}).get("query", {}))
+        except Exception as error:
+            warnings.append("The dry-run preview failed. No execution was requested.")
+            return {"status": "failed", "project": project, "job_project": c.project, "location": location,
+                    "scope": scope, "since": since.isoformat(), "until": until.isoformat(),
+                    "max_bytes_billed": max_bytes_billed, "receipt": None, "error": public_error(error)[0],
+                    "warnings": warnings}
+        estimated = reported if reported and reported > 0 and accuracy in ("PRECISE", "UPPER_BOUND") else None
+        warnings.extend([
+            "INFORMATION_SCHEMA scans are uncached and may be billed (10 MB minimum on demand).",
+            "The byte cap limits on-demand scan charges; it is not a capacity/slot spending cap.",
+            "Candidates are successful, non-cached query jobs created in this window and location; script parents and Sounding scans are excluded.",
+            "Rankings use known totals, which can be incomplete. High usage and repeated queries are leads, not proof of waste or guaranteed savings.",
+            "Normalized hashes group query templates, not identical results; they may change with underlying schemas or views.",
+            "Dollar figures are US on-demand scan equivalents, not invoices; external services and model-training charges are not estimated.",
+        ])
+        if estimated is None:
+            warnings.append("The dry-run estimate is unknown; zero or missing bytes do not mean execution is free. The execution byte cap still applies.")
+        if not receipt["free"]:
+            warnings.append("The preview response did not confirm a free dry run; execution is blocked.")
+        over_budget = reported is not None and reported > max_bytes_billed
+        if over_budget:
+            warnings.append("The dry-run bytes exceed the cap. Shorten the window or explicitly increase the cap.")
+        result = {"status": "preview", "project": project, "job_project": c.project,
+                  "location": location, "scope": scope, "since": since.isoformat(),
+                  "until": until.isoformat(), "hours": hours, "rank_by": rank_by, "limit": limit,
+                  "thresholds": {"min_billed_bytes": min_billed_bytes, "min_slot_ms": min_slot_ms},
+                  "max_bytes_billed": max_bytes_billed,
+                  "max_scan_usd_on_demand": catalog.usd(max_bytes_billed),
+                  "reported_bytes": reported, "estimated_bytes": estimated,
+                  "estimate_status": ("upper_bound" if accuracy == "UPPER_BOUND" else "estimated") if estimated else "unknown",
+                  "within_byte_cap": not over_budget if estimated is not None else None,
+                  "price_basis": PRICE_BASIS, "sql": sql, "warnings": warnings, "receipt": receipt}
+        if not allow_billed:
+            return result
+        if not receipt["free"] or over_budget:
+            result["status"] = "blocked"
+            return result
+        _execute_scan(c, config, result)
     try:
         return catalog.save_workload_report(result)
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         # A local write failure must not discard a paid result and encourage another scan.
-        logging.exception("Could not save completed workload report")
+        logging.warning("Could not confirm that the workload report was saved")
         result.update(report_id=None, saved_at=None)
-        warnings.append("The scan completed but could not be saved locally. Keep this result; rerunning would execute another billed scan.")
+        warnings.append("The scan report could not be saved locally. Keep this result and inspect the job before retrying.")
         return result
+
+
+def _execute_scan(c, config, report):
+    """Submit once. Keep enough evidence to resolve a lost response without resubmission."""
+    execution = bigquery.QueryJobConfig.from_api_repr(config.to_api_repr())
+    assert isinstance(execution, bigquery.QueryJobConfig)
+    execution.dry_run = False
+    execution.job_timeout_ms = 60_000  # best effort, not a hard slot budget
+    requested_id = "sounding_" + uuid.uuid4().hex
+    receipt = {"call": "jobs.insert (INFORMATION_SCHEMA query)", "free": False,
+               "requested_job_id": requested_id, "job_id": None, "job_project": c.project,
+               "location": report["location"], "maximum_bytes_billed": report["max_bytes_billed"],
+               "billed_bytes": None, "processed_bytes": None, "slot_ms": None,
+               "usd_on_demand_equivalent": None, "state": None}
+    report.update(status="failed", preview_receipt=report["receipt"], receipt=receipt,
+                  opportunities=[], total_candidates=None, truncated=False)
+    try:
+        job = c.query(report["sql"], job_config=execution, location=report["location"],
+                      job_id=requested_id, job_retry=None, retry=None)
+    except (Exception, KeyboardInterrupt) as error:
+        report["error"] = _scan_error(error)
+        if isinstance(error, (BadRequest, Forbidden, NotFound, TooManyRequests)):
+            receipt.update(submission="rejected", source="BigQuery rejected the submission.")
+            report["warnings"].append("The metadata job was rejected. No replacement was submitted.")
+        else:
+            receipt.update(submission="unknown", source="No reliable submission response.")
+            report["warnings"].append("Submission is uncertain. Inspect requested_job_id in the job project "
+                                      "and location before retrying. The scan may have run.")
+        return
+
+    receipt.update(submission="submitted", job_id=requested_id, source="BigQuery job statistics.")
+    try:
+        receipt.update(job_id=job.job_id or requested_id, job_project=job.project or c.project,
+                       location=job.location or report["location"])
+        rows = [_json_value(row) for row in job.result()]
+        opportunities = [workload.opportunity(row) for row in rows]
+        count = rows[0]["total_candidates"] if rows else 0
+        report.update(status="complete", opportunities=opportunities, total_candidates=count,
+                      truncated=count > len(rows))
+        if not rows:
+            report["warnings"].append("No candidates in this scope. Check location, identity, window and thresholds. "
+                                      "This does not establish zero project usage.")
+    except (Exception, KeyboardInterrupt) as error:
+        report["error"] = _scan_error(error)
+        report["warnings"].append("The scan did not return a complete result. Inspect the job ID for status and "
+                                  "billing. No replacement job was submitted.")
+
+    # result() can populate final statistics even when reading or converting rows failed.
+    stats = job._properties.get("statistics") or {}
+    if not isinstance(stats, dict):
+        stats = {}
+        report["warnings"].append("BigQuery returned unreadable job statistics.")
+    query = stats.get("query") or {}
+    try:
+        receipt["state"] = job.state
+    except (AttributeError, TypeError):
+        report["warnings"].append("BigQuery returned an unreadable job state.")
+    for key, read in (("billed_bytes", lambda: _int(query.get("totalBytesBilled"))),
+                      ("processed_bytes", lambda: _int(query.get("totalBytesProcessed"))),
+                      ("slot_ms", lambda: slot_ms(stats))):
+        try:
+            receipt[key] = read()
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            report["warnings"].append(f"BigQuery returned an unreadable {key} statistic.")
+    receipt["usd_on_demand_equivalent"] = catalog.usd(receipt["billed_bytes"])
 
 
 def inspect_query_job(job_id: str, location: str, *, project: str | None = None,
@@ -856,8 +1024,8 @@ def inspect_query_job(job_id: str, location: str, *, project: str | None = None,
         workload.identifier(project, "project")
     if type(include_sql) is not bool:
         raise SoundingError("include_sql must be true or false.")
-    c = client()
-    job = c.get_job(job_id, project=project or c.project, location=location)
+    with closing(client()) as c:
+        job = c.get_job(job_id, project=project or c.project, location=location)
     if job.job_type != "query":
         raise SoundingError("The requested job is not a query job.")
     props = job._properties
@@ -891,7 +1059,7 @@ def inspect_query_job(job_id: str, location: str, *, project: str | None = None,
             "created": _iso(job.created), "started": _iso(job.started), "ended": _iso(job.ended),
             "billed_bytes": _int(query.get("totalBytesBilled")),
             "processed_bytes": _int(query.get("totalBytesProcessed")),
-            "slot_ms": _int(query.get("totalSlotMs")), "cache_hit": query.get("cacheHit"),
+            "slot_ms": slot_ms(stats), "cache_hit": query.get("cacheHit"),
             "labels": props.get("configuration", {}).get("labels", {}),
             "referenced_tables": [_ref(r) for r in query.get("referencedTables", [])],
             "performance_insights": insights, "findings": findings,

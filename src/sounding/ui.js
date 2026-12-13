@@ -15,21 +15,24 @@ async function api(path, body) {
   const headers = {"X-Sounding-Token": token};
   if (body) headers["Content-Type"] = "application/json";
   const r = await fetch(path, {headers, ...(body ? {method: "POST", body: JSON.stringify(body)} : {})});
-  const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error || r.statusText); return j;
+  const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
 
 // A receipt is evidence copied from BigQuery's response (dry runs) or the call type (free API calls).
 function receiptHtml(r) {
   if (!r) return "";
-  if (r.call.startsWith("jobs.insert")) {
+  const free = r.free === true;
+  if (r.call?.startsWith("jobs.insert")) {
     const n = r.calls ? `${r.calls} dry runs · ` : "";
     const jobs = r.calls ? `${r.jobs_created} jobs created` : (r.job_id ? `job ${esc(r.job_id)} created` : "no job created");
-    return `<div class="receipt${r.free ? "" : " unconfirmed"}" title="${esc(r.source)}">${r.free ? "✓" : "⚠"} Receipt from BigQuery: ${n}dry run ${r.dry_run_confirmed ? "confirmed" : "NOT confirmed"} · billed ${r.billed_bytes == null ? "unknown" : bytes(r.billed_bytes)} · ${jobs}</div>`;
+    return `<div class="receipt${free ? "" : " unconfirmed"}" title="${esc(r.source)}">${free ? "✓" : "⚠"} Receipt from BigQuery: ${n}dry run ${r.dry_run_confirmed ? "confirmed" : "NOT confirmed"} · billed ${r.billed_bytes == null ? "unknown" : bytes(r.billed_bytes)} · ${jobs}</div>`;
   }
+  if (!free) return '<div class="receipt unconfirmed">Free status unconfirmed</div>';
   return `<div class="receipt" title="${esc(r.source)}">✓ Receipt: <code>${esc(r.call)}</code> · free API calls, no job created</div>`;
 }
 
 let current = null, seq = 0, viewSeq = 0, renderSeq = 0, estimateSeq = 0;
+let tableRequest = 0;
 let nextOffset = null, displayed = 0;
 let hierarchy = [], scopeProject = "", scopeDataset = "", browseSeq = 0, statsSeq = 0;
 let detailKind = "overview";
@@ -39,7 +42,39 @@ let appPage = "catalog", refreshState = {status: "idle"};
 const refreshFlow = {submission: "idle", polling: "idle", generation: 0, timer: null, completed: null, imported: ""};
 let selectedProjects = new Set(), selectedDatasets = new Set();
 
+// Browser history contains only navigation state. SQL drafts stay in memory.
+let activeHash = null, restoring = null, scrollTimer;
+let mobilePane = "results", listTop = 0;
+function showPane(pane) {
+  const results = $("#results");
+  if (results.clientHeight) listTop = results.scrollTop;
+  mobilePane = pane;
+  $("main").classList.toggle("show-detail", pane === "detail");
+  $("main").classList.toggle("show-projects", pane === "projects");
+  $("#mobile-projects").setAttribute("aria-expanded", String(pane === "projects"));
+  $("#mobile-projects").textContent = pane === "projects" ? "← Tables" : "Projects & datasets";
+  $("#mobile-toggle").textContent = pane === "detail" ? "← Back to results" : "Show details";
+  if (pane === "results") results.scrollTop = listTop;
+}
+function place() {
+  return {sounding:true, project:scopeProject, dataset:scopeDataset, query:$("#q").value,
+    shown:displayed, top:$("#results").clientHeight ? $("#results").scrollTop : listTop,
+    treeTop:$("#browser").scrollTop, reportFilters, pane:mobilePane};
+}
+function savePlace() {
+  if (restoring || !activeHash || activeHash !== (location.hash || "#")) return;
+  history.replaceState(place(), "", activeHash);
+}
+function visit(hash) {
+  if (restoring) return;
+  if (hash === activeHash) history.replaceState(place(), "", hash);
+  else history.pushState(place(), "", hash);
+  activeHash = hash;
+}
+
 function setPage(page) {
+  savePlace();
+  rememberEditor();
   appPage = page;
   $("main").classList.toggle("workspace", page !== "catalog");
   $("#results").hidden = page !== "catalog";
@@ -53,16 +88,92 @@ function setPage(page) {
 
 function reportPage() {
   setPage("report"); detailKind = "report"; ++viewSeq; ++renderSeq;
-  history.replaceState(null, "", "#cost-report");
+  visit("#cost-report");
   $("#detail").innerHTML = `<h2 class="overview-title">Cost report</h2><p class="desc">See jobs your Google identity ran in the configured job project, using the free jobs API.</p>
     <div class="toolbar"><label>Time window<select id="report-window"><option value="24">24 hours</option><option value="168">7 days</option><option value="720">30 days</option><option value="4320">180 days</option></select></label><button id="load-report" class="primary">Load cost report</button></div>
-    <p class="hint">Uses existing Google credentials. Scan-price equivalents are not your Cloud Billing invoice.</p>`;
+    <p class="hint">Uses existing Google credentials. Scan-price equivalents are not your Cloud Billing invoice.</p>
+    <h3>Saved workload scans</h3>
+    <p>Review previous query opportunities, job IDs and billing receipts on this computer. No Google calls.</p>
+    <button data-saved-reports>Browse saved reports</button>`;
   $("#load-report").onclick = () => costReport(Number($("#report-window").value));
+}
+
+const localTime = value => value ? esc(new Date(value).toLocaleString()) : "Unknown";
+const scanScope = r => `${esc(r.project)} · ${esc(r.location)} · ${r.scope === "project" ? "project jobs" : r.scope === "user" ? "my jobs" : "unknown scope"}`;
+let reportFilters = {project:"", location:"", scope:"", offset:0};
+
+async function savedReportsPage(filters = reportFilters) {
+  reportFilters = filters;
+  const {project, location, scope, offset} = filters;
+  setPage("report"); detailKind = "saved-reports"; const my = ++viewSeq; ++renderSeq;
+  visit("#query-reports");
+  $("#detail").innerHTML = `<h2 class="overview-title">Saved workload scans</h2>
+    <p class="desc">Reports on this computer, newest first. Browsing these results never starts a scan.</p>
+    <form class="toolbar" id="saved-filters">
+      <label>Project<input id="saved-project" placeholder="All projects" value="${esc(project)}"></label>
+      <label>Location<input id="saved-location" placeholder="All locations" value="${esc(location)}"></label>
+      <label>Visibility<select id="saved-scope"><option value="">All scopes</option><option value="user">My jobs</option><option value="project">Project jobs</option></select></label>
+      <button type="submit">Filter</button></form>
+    <div id="saved-list" aria-live="polite">Looking for saved reports…</div>`;
+  $("#saved-scope").value = scope;
+  $("#saved-filters").onsubmit = e => {
+    e.preventDefault();
+    savedReportsPage({project:$("#saved-project").value.trim(), location:$("#saved-location").value.trim(),
+      scope:$("#saved-scope").value, offset:0});
+  };
+  try {
+    const page = await api(`/api/query-reports?project=${encodeURIComponent(project)}&location=${encodeURIComponent(location)}&scope=${encodeURIComponent(scope)}&offset=${offset}`);
+    if (my !== viewSeq) return;
+    $("#saved-list").innerHTML = (page.items.length ? page.items.map(r => `<button class="saved-report" data-report-id="${esc(r.report_id)}">
+      <strong>${scanScope(r)}</strong><span class="status-${esc(r.status)}">${esc(r.status)}</span>
+      <span class="hint">Saved ${localTime(r.saved_at)} · job project ${esc(r.job_project || "unknown")}</span></button>`).join("")
+      : '<p>No saved reports match this scope.</p>') +
+      `<div class="toolbar">${offset ? '<button id="newer-reports">Newer reports</button>' : ""}${page.next_offset != null ? '<button id="older-reports">Older reports</button>' : ""}</div>`;
+    if (offset) $("#newer-reports").onclick = () => savedReportsPage({...filters, offset:Math.max(0, offset - 20)});
+    if (page.next_offset != null) $("#older-reports").onclick = () => savedReportsPage({...filters, offset:page.next_offset});
+  } catch (err) { if (my === viewSeq) $("#saved-list").textContent = err.message; }
+}
+
+function savedScanHtml(r) {
+  const receipt = r.receipt || {};
+  const opportunities = r.opportunities || [];
+  return `<button data-saved-reports>← Saved reports</button><h2 class="overview-title">${scanScope(r)}</h2>
+    <div class="chips"><span class="chip">${esc(r.status)}</span><span class="chip">Saved ${localTime(r.saved_at)}</span></div>
+    <p>${localTime(r.since)} – ${localTime(r.until)} · job project <code>${esc(r.job_project)}</code></p>
+    <p class="hint">Local report <code>${esc(r.report_id)}</code> · Values describe the original scan.</p>
+    ${r.error ? `<p class="err">${esc(r.error)}</p>` : ""}
+    <h3>Scan receipt</h3>
+    <p>${esc(receipt.submission || receipt.state || "Status unavailable")} · ${receipt.job_id ? "Job" : "Requested job ID"} <code>${esc(receipt.job_id || receipt.requested_job_id || "unknown")}</code></p>
+    <p>Billed bytes ${bytes(receipt.billed_bytes)} · Slot seconds ${receipt.slot_ms == null ? "unknown" : num(receipt.slot_ms / 1000)} · On-demand equivalent ${usd(receipt.usd_on_demand_equivalent)}</p>
+    <details><summary>Receipt and preview evidence</summary><pre>${esc(JSON.stringify({receipt, preview_receipt:r.preview_receipt}, null, 2))}</pre></details>
+    <details ${r.status === "failed" ? "open" : ""}><summary>Scope and limitations</summary>${(r.warnings || []).map(w => `<p>${esc(w)}</p>`).join("")}</details>
+    <h3>Query opportunities</h3>
+    ${r.status === "failed" ? '<p class="notes">Results are incomplete. Check the receipt before retrying.</p>' :
+      `<p class="hint">${num(opportunities.length)} of ${num(r.total_candidates)} candidates · ranked by ${r.rank_by === "slot_ms" ? "slot time" : "billed bytes"}. These are leads for investigation.</p>`}
+    ${opportunities.map((o,i) => `<article class="refresh-box">
+      <strong>${i+1}. ${esc(o.statement_type)} · ${num(o.executions)} runs</strong>
+      <p>Billed bytes ${bytes(o.billed_bytes)} · Slot seconds ${o.slot_ms == null ? "unknown" : num(o.slot_ms/1000)}</p>
+      ${(o.findings || []).map(f => `<p><b>${esc(f.signal.replaceAll("_", " "))}</b> · ${esc(f.next_step)}</p>`).join("")}
+      ${(o.warnings || []).map(w => `<p class="hint">${esc(w)}</p>`).join("")}
+      <div class="hint">Representative job IDs</div>${(o.sample_jobs || []).map(j => `<div><code>${esc(j.job_id)}</code> · ${localTime(j.creation_time)}</div>`).join("") || "None saved"}
+    </article>`).join("")}`;
+}
+
+async function savedReport(id) {
+  setPage("report"); detailKind = "saved-report"; const my = ++viewSeq; ++renderSeq;
+  visit("#query-report/" + encodeURIComponent(id));
+  $("#detail").textContent = "Reading saved report…";
+  try {
+    const report = await api("/api/query-report?report_id=" + encodeURIComponent(id));
+    if (my === viewSeq) $("#detail").innerHTML = savedScanHtml(report);
+  } catch (err) {
+    if (my === viewSeq) $("#detail").innerHTML = `<button data-saved-reports>← Saved reports</button><p class="err">${esc(err.message)}</p>`;
+  }
 }
 
 async function docsPage() {
   setPage("docs"); detailKind = "docs"; const my = ++viewSeq; ++renderSeq;
-  history.replaceState(null, "", "#docs");
+  visit("#docs");
   $("#detail").textContent = "Loading documentation…";
   try { const d = await api("/api/docs"); if (my === viewSeq) $("#detail").innerHTML = d.html; }
   catch (err) { if (my === viewSeq) $("#detail").textContent = err.message; }
@@ -109,18 +220,25 @@ function updateRefreshProgress() {
   $("#refresh-banner").innerHTML = progressHtml(refreshState) + '<button data-page="refresh">View refresh</button>';
   if (appPage !== "refresh" || !$("#refresh-progress")) return;
   $("#start-refresh").disabled = refreshBusy();
-  if ($("#resume-import")) $("#resume-import").disabled = refreshBusy();
+  const resume = $("#resume-import");
+  resume.hidden = !refreshState.id || !["failed", "partial", "interrupted"].includes(refreshState.status);
+  resume.disabled = refreshBusy() || resume.hidden;
+  resume.textContent = refreshState.include_preview_rows ? "Resume with row samples" : "Resume last import";
   const rows = [...(refreshState.projects || []).map(r => ({...r, target:r.project, progress:`${r.datasets} datasets discovered`})),
     ...(refreshState.datasets || []).map(r => ({...r, target:r.dataset, progress:`${r.done} / ${r.total} items`}))];
   $("#refresh-progress").innerHTML = refreshState.status === "idle" ? '<p class="hint">Choose a scope and start a refresh. Progress will remain visible while you browse other tabs.</p>' :
-    `<div class="refresh-box">${progressHtml(refreshState)}<p class="hint">Mode: ${refreshState.inventory_only ? "inventory" : "full metadata"} · Include: ${esc((refreshState.filters?.include_datasets || []).join(", ") || "all datasets")} · Exclude: ${esc((refreshState.filters?.exclude_datasets || []).join(", ") || "none")} · Hidden datasets: ${refreshState.filters?.include_hidden ? "included" : "excluded"} · ${num((refreshState.excluded_datasets || []).length)} datasets excluded</p>${(refreshState.warnings || []).map(w => `<p class="hint">${esc(w)}</p>`).join("")}</div>
+    `<div class="refresh-box">${progressHtml(refreshState)}
+     <p><strong>Saved targets</strong> · ${esc([...(refreshState.requested_projects || []), ...(refreshState.requested_datasets || [])].join(", ") || "Unavailable")}</p>
+     <p class="hint">${refreshState.inventory_only ? "Inventory" : "Full metadata"} · Include ${esc((refreshState.filters?.include_datasets || []).join(", ") || "all datasets")} · Exclude ${esc((refreshState.filters?.exclude_datasets || []).join(", ") || "none")} · Hidden datasets ${refreshState.filters?.include_hidden ? "included" : "excluded"} · ${num((refreshState.excluded_datasets || []).length)} datasets excluded</p>
+     ${refreshState.include_preview_rows ? '<p class="notes"><strong>Row samples enabled.</strong> This import reads and saves up to 10 rows per native table on this computer, including when resumed.</p>' : '<p class="hint">No row samples requested.</p>'}
+     ${(refreshState.warnings || []).map(w => `<p class="hint">${esc(w)}</p>`).join("")}</div>
      <div class="scroll"><table><thead><tr><th>Project / dataset</th><th>Status</th><th>Progress</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r.target)}${r.message ? `<div class="err">${esc(r.message)}</div>` : ""}</td><td class="status-${esc(r.status)}">${esc(r.status)}</td><td>${esc(r.progress)}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
 function refreshPage(project, dataset) {
   if (project || dataset) { selectedProjects = new Set(project ? [project] : []); selectedDatasets = new Set(dataset ? [dataset] : []); }
   setPage("refresh"); detailKind = "refresh"; ++viewSeq; ++renderSeq;
-  history.replaceState(null, "", "#refresh");
+  visit("#refresh");
   $("#detail").innerHTML = `<h2 class="overview-title">Refresh metadata</h2>
     <p class="desc">Import schemas, storage, partitions, clusters, routines, models and row-access policies. Recommendations and table insights are cached per project and location for 24 hours. Choose individual datasets or whole projects to discover accessible datasets, including new ones.</p>
     <p class="hint">Row samples are optional: load them on a table or use the CLI's --include-preview-rows flag. Including rows can add a material delay.</p>
@@ -132,17 +250,22 @@ function refreshPage(project, dataset) {
       <label>Include datasets<input id="refresh-include" placeholder="*prod*, project.dataset"></label>
       <label>Exclude datasets<input id="refresh-exclude" placeholder="stage*, *_scratch"></label>
       <label>Concurrent projects<input id="refresh-concurrency" type="number" min="1" max="4" value="1"></label></div>
-    <p><label><input id="refresh-hidden" type="checkbox"> Include hidden datasets</label> ${refreshState.id ? '<button id="resume-import">Resume last import</button>' : ""}</p>
-    <p class="hint">Patterns match dataset names or project.dataset. Exclusions win. Inventory omits schemas and view SQL until you load them on a table. Resume uses the same targets, filters and mode; completed datasets are skipped.</p>
-    <div id="refresh-error" class="err" role="status"></div><div id="refresh-progress"></div>`;
+    <p><label><input id="refresh-hidden" type="checkbox"> Include hidden datasets</label></p>
+    <p class="hint">Patterns match dataset names or project.dataset. Exclusions win. Inventory omits schemas and view SQL. Starting here imports metadata only and replaces the last checkpoint.</p>
+    <div id="refresh-error" class="err" role="status"></div>
+    <h3>Last import <button id="resume-import" hidden aria-describedby="refresh-progress">Resume last import</button></h3>
+    <p class="hint">Resume uses the saved targets, filters and sample setting below. Completed datasets are skipped.</p>
+    <div id="refresh-progress"></div>`;
   $("#start-refresh").onclick = startRefresh;
-  if ($("#resume-import")) $("#resume-import").onclick = async () => {
-    if (refreshBusy()) return;
+  $("#resume-import").onclick = async () => {
+    if (refreshBusy() || $("#resume-import").hidden) return;
     $("#refresh-error").textContent = "";
     const my = viewSeq;
     try {
       await submitRefresh({projects:refreshState.requested_projects, datasets:refreshState.requested_datasets,
-        inventory_only:!!refreshState.inventory_only, include_preview_rows:!!refreshState.include_preview_rows, ...(refreshState.filters || {}),
+        inventory_only:refreshState.inventory_only === true, include_preview_rows:refreshState.include_preview_rows === true,
+        include_datasets:refreshState.filters?.include_datasets || [], exclude_datasets:refreshState.filters?.exclude_datasets || [],
+        include_hidden:refreshState.filters?.include_hidden === true,
         project_concurrency:refreshState.project_concurrency || 1, resume:true});
     } catch (err) { if (my === viewSeq) $("#refresh-error").textContent = err.message; }
   };
@@ -155,7 +278,7 @@ async function reloadCatalog() {
   if (appPage !== "catalog" || view !== viewSeq) return;
   if (detailKind === "dataset") await openDataset(scopeDataset);
   else if (detailKind === "model" && current) await openModel(current);
-  else { search(); if (detailKind === "table" && current) await open(current); }
+  else { search(0, place()); if (detailKind === "table" && current) await open(current, true); }
 }
 
 async function startRefresh() {
@@ -187,7 +310,7 @@ async function pollRefresh() {
     if (isRefreshing() && refreshFlow.imported !== imported) {
       refreshFlow.imported = imported;
       await Promise.all([loadCatalog(), loadStats()]);
-      if (appPage === "catalog") search();
+      if (appPage === "catalog") search(0, place());
     }
     if (generation !== refreshFlow.generation) return;
     const completion = `${state.id}:${state.started_at}:${state.finished_at}:${state.status}`;
@@ -223,15 +346,17 @@ function renderTree() {
 }
 
 function selectScope(project = "", dataset = "") {
+  clearTimeout(timer);
+  const prior = restoring || (scopeProject === project && scopeDataset === dataset ? place() : null);
   scopeProject = project; scopeDataset = dataset;
-  current = null; nextOffset = null; ++seq;
+  current = null; nextOffset = null; displayed = 0; ++seq;
   $("#more").hidden = true;
   $("#list").textContent = "Loading tables…";
   $("#count").textContent = "";
   $("#scope").textContent = dataset || project || "All projects";
-  $("#q").placeholder = dataset ? "Search this dataset…" : project ? "Search this project…" : "Search tables, columns, descriptions…  (/ to focus)";
+  $("#q").placeholder = dataset ? "Search this dataset…" : project ? "Search this project…" : "Search tables and columns…";
   renderTree();
-  search();
+  search(0, prior);
 }
 
 function crumbs(project, dataset) {
@@ -240,35 +365,52 @@ function crumbs(project, dataset) {
 
 function overview(project = "") {
   setPage("catalog");
+  showPane(restoring?.pane || "results");
   detailKind = "overview"; ++viewSeq; ++renderSeq;
   selectScope(project);
-  history.replaceState(null, "", project ? "#project/" + encodeURIComponent(project) : "#");
+  visit(project ? "#project/" + encodeURIComponent(project) : "#");
   renderOverview();
 }
 
+function sizeSummary(s) {
+  if (!s.unknown_size_tables) return bytes(s.bytes);
+  const known = s.known_bytes == null ? "Size unknown" : bytes(s.known_bytes) + " known";
+  return `${known} · ${num(s.unknown_size_tables)} missing size${s.unknown_size_tables === 1 ? "" : "s"}`;
+}
+
+function coverageLabel(kind, count, status) {
+  if (status === "harvested" || status === true) return `${num(count)} ${kind}`;
+  if (status === "not_requested") return kind + " not requested";
+  if (status === "denied") return kind + " access denied";
+  if (status === "quota") return kind + " quota reached";
+  return count ? `${num(count)} ${kind} saved · incomplete` : kind + " unknown";
+}
+
 function renderOverview() {
-  const my = viewSeq, project = scopeProject;
+  const my = ++renderSeq, project = scopeProject;
   const p = hierarchy.find(p => p.project === scopeProject);
   const datasets = p ? p.datasets : [];
   $("#detail").innerHTML = `${crumbs(scopeProject)}<div class="eyebrow">Local catalog · free to browse</div>
     <h2 class="overview-title">${project ? esc(project) : "Explore your catalog"}</h2>
-    <p class="desc">${p ? datasets.length ? `${num(datasets.length)} datasets · ${num(p.tables)} tables · ${num(p.routines)} routines · ${num(p.models || 0)} models. Choose a dataset to explore its tables and settings.` : "No accessible, non-hidden datasets were found during the last project discovery." : project ? "Datasets appear here as their imports finish. Follow progress in the sidebar or Refresh metadata tab." : "Enter a Google Cloud project ID to start importing its datasets, or browse a saved project below."}</p>
+    <p class="desc">${p ? datasets.length ? `${num(datasets.length)} datasets · ${num(p.tables)} tables · ${coverageLabel("routines", p.routines, p.routines_complete)} · ${coverageLabel("models", p.models, p.models_complete)}. Choose a dataset to explore its tables and settings.` : "No dataset snapshots are saved for this project. Check Refresh metadata for exclusions or access errors." : project ? "Datasets appear here as their imports finish. Follow progress in the sidebar or Refresh metadata tab." : "Enter a Google Cloud project ID to start importing its datasets, or browse a saved project below."}</p>
     <div class="toolbar">${p ? `<button class="primary" data-refresh-project="${esc(p.project)}">Refresh this project…</button>` : '<button class="primary" data-page="refresh">Refresh projects or datasets…</button>'}</div>
     <div class="cards">${project ? datasets.map(d => `<button class="catalog-card" data-dataset="${esc(d.dataset)}">
-      <strong>${esc(d.dataset_id)}</strong><span class="hint">${num(d.tables)} tables · ${num(d.routines)} routines · ${num(d.models || 0)} models${d.location ? " · " + esc(d.location) : ""}</span>
-      ${d.description ? `<p>${esc(d.description.slice(0, 180))}</p>` : ""}<span class="hint">${bytes(d.bytes)} · harvested ${ago(d.harvested_at)}</span></button>`).join("")
+      <strong>${esc(d.dataset_id)}</strong><span class="hint">${num(d.tables)} tables · ${coverageLabel("routines", d.routines, d.routines_status)} · ${coverageLabel("models", d.models, d.models_status)}${d.location ? " · " + esc(d.location) : ""}</span>
+      ${d.description ? `<p>${esc(d.description.slice(0, 180))}</p>` : ""}<span class="hint">${sizeSummary(d)} · harvested ${ago(d.harvested_at)}</span></button>`).join("")
       : hierarchy.map(p => `<button class="catalog-card" data-project="${esc(p.project)}"><strong>${esc(p.project)}</strong><span class="hint">${num(p.datasets.length)} datasets · ${num(p.tables)} tables</span><p>Explore datasets →</p></button>`).join("")}</div>${project ? '<div id="project-recommendations"></div>' : ""}`;
   if (project) api("/api/recommendations?project=" + encodeURIComponent(project)).then(r => {
-    if (my === viewSeq && detailKind === "overview" && scopeProject === project) $("#project-recommendations").innerHTML = recommendationsSection(r);
-  }).catch(err => { if (my === viewSeq && detailKind === "overview") $("#project-recommendations").textContent = err.message; });
+    if (my === renderSeq && detailKind === "overview" && scopeProject === project) $("#project-recommendations").innerHTML = recommendationsSection(r);
+  }).catch(err => { if (my === renderSeq && detailKind === "overview" && scopeProject === project) $("#project-recommendations").textContent = err.message; });
 }
 
 async function openDataset(dataset) {
+  const same = detailKind === "dataset" && scopeDataset === dataset;
   setPage("catalog");
+  showPane(restoring?.pane || (same ? mobilePane : "results"));
   const project = dataset.slice(0, dataset.lastIndexOf(".")), my = ++viewSeq;
   detailKind = "dataset"; ++renderSeq;
   selectScope(project, dataset);
-  history.replaceState(null, "", "#dataset/" + encodeURIComponent(dataset));
+  visit("#dataset/" + encodeURIComponent(dataset));
   $("#detail").textContent = "Loading dataset…";
   try {
     const d = await api("/api/dataset?dataset=" + encodeURIComponent(dataset));
@@ -278,14 +420,14 @@ async function openDataset(dataset) {
       ["Default table expiry", d.default_table_expiration_ms == null ? null : num(d.default_table_expiration_ms / 864e5) + " days"],
       ["Default partition expiry", d.default_partition_expiration_ms == null ? null : num(d.default_partition_expiration_ms / 864e5) + " days"]].filter(([, v]) => v != null);
     $("#detail").innerHTML = `${crumbs(project)}<div class="eyebrow">Dataset · local snapshot</div><h2 class="overview-title">${esc(dataset.slice(dataset.lastIndexOf(".") + 1))}</h2>
-      <div class="chips"><span class="chip">${num(d.tables)} tables</span><span class="chip">${num(d.routines.length)} routines</span>${d.location ? `<span class="chip">${esc(d.location)}</span>` : ""}${saved ? `<span class="chip" title="${esc(saved.harvested_at)}">harvested ${ago(saved.harvested_at)}</span>` : ""}</div>
+      <div class="chips"><span class="chip">${num(d.tables)} tables</span><span class="chip">${coverageLabel("routines", d.routines.length, d.routines_status)}</span><span class="chip">${coverageLabel("models", (d.models || []).length, d.models_status)}</span>${d.location ? `<span class="chip">${esc(d.location)}</span>` : ""}${saved ? `<span class="chip" title="${esc(saved.harvested_at)}">harvested ${ago(saved.harvested_at)}</span>` : ""}</div>
       ${d.friendly_name ? `<p>${esc(d.friendly_name)}</p>` : ""}${d.description ? `<p class="desc">${esc(d.description)}</p>` : ""}${labelChips(d.labels)}
-      <p class="desc">${d.tables ? "Choose a table from the list to inspect its schema and metadata. Search is scoped to this dataset." : "This dataset has no tables in its latest saved snapshot."}</p>
+      <p class="desc">${d.tables ? "Choose a table to see its saved metadata. Search is scoped to this dataset." : "This dataset has no tables in its latest saved snapshot."}</p>
       <div class="toolbar"><button class="primary" data-refresh-dataset="${esc(dataset)}">Refresh this dataset…</button></div>
       ${settings.length ? `<h3>Dataset settings</h3><dl class="details">${settings.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>` : ""}
       ${d.routines_status === "denied" ? '<p class="notes">Routine metadata was unavailable during the last harvest because access was denied.</p>' : ""}
       ${d.routines.length ? `<h3>Routines</h3><div class="scroll"><table><thead><tr><th>Name</th><th>Type</th><th>Language</th><th>Returns</th></tr></thead><tbody>${d.routines.map(r => `<tr><td class="path" title="${esc(r.signature)}">${esc(r.routine.slice(r.routine.lastIndexOf(".") + 1))}</td><td>${esc(r.type)}</td><td>${esc(r.language)}</td><td>${esc(r.returns)}</td></tr>`).join("")}</tbody></table></div>` : ""}
-      <h3>Models <span class="hint">${num((d.models || []).length)} saved</span></h3>${metadataStatus(d.models_status, d.models_message)}
+      <h3>Models <span class="hint">${d.models?.length ? num(d.models.length) + " saved" : ""}</span></h3>${metadataStatus(d.models_status, d.models_message)}
       ${(d.models || []).length ? `<table><thead><tr><th>Name</th><th>Type</th><th>Details</th></tr></thead><tbody>${d.models.map(m => `<tr><td><button data-model="${esc(m.fqn)}">${esc(m.model_id)}</button></td><td>${esc(m.type || "Unknown")}</td><td>${esc(m.metadata_status)}</td></tr>`).join("")}</tbody></table>` : d.models_status === "harvested" ? '<p class="hint">No models found in this dataset.</p>' : ""}
       ${recommendationsSection(d.recommendations)}`;
   } catch (err) { if (my === viewSeq) $("#detail").innerHTML = `<div class="err">${esc(err.message)}</div>`; }
@@ -302,27 +444,56 @@ async function loadCatalog() {
   } catch (err) { if (my === browseSeq) $("#tree").textContent = err.message; }
 }
 
-async function search(offset = 0) {
+function matchSnippet(description, q) {
+  if (!q || !description) return "";
+  const index = description.toLowerCase().indexOf(q.toLowerCase());
+  if (index < 0) return "";
+  const start = Math.max(0, index - 44), end = index + q.length + 64;
+  return `<div class="snippet">${start ? "…" : ""}${hl(description.slice(start, end), q)}${end < description.length ? "…" : ""}</div>`;
+}
+
+function resultLink(r, q) {
+  const parts = r.table.split("."), t = parts.pop(), d = parts.pop(), p = parts.join(".");
+  const cols = r.matched_columns.slice(0, 4).map(c => hl(c, q) + (c.toLowerCase().includes(q.toLowerCase()) ? "" : " (description)")).join(", ") + (r.matched_column_count > 4 ? ` +${r.matched_column_count - 4}` : "");
+  const selected = r.table === current && detailKind === "table";
+  return `<a href="#${esc(encodeURIComponent(r.table))}" class="r${selected ? " sel" : ""}" data-fqn="${esc(r.table)}" aria-current="${selected ? "page" : "false"}">
+    <div class="name"><span class="ds">${!scopeProject ? hl(p, q) + "." : ""}${!scopeDataset ? hl(d, q) + "." : ""}</span><b>${hl(t, q)}</b></div>
+    <div class="meta"><span>${bytes(r.bytes)}</span><span>${num(r.rows)} rows</span><span>${r.type === "VIEW" ? "view" : "full scan " + usd(r.full_scan_usd)}</span><span>${ago(r.modified)}</span>
+      ${r.metadata_level === "inventory" ? "<span>Name only</span>" : ""}</div>
+    ${matchSnippet(r.description, q)}
+    ${cols ? `<div class="cols">Columns · ${cols}</div>` : ""}</a>`;
+}
+
+async function search(offset = 0, prior = null) {
   const q = $("#q").value.trim(), my = ++seq;
   $("#more").disabled = true;
   try {
-  const page = await api("/api/search?q=" + encodeURIComponent(q) + "&offset=" + offset + scopeQuery());
-  if (my !== seq) return;
-  const rows = page.items;
-  displayed = (offset ? displayed : 0) + rows.length;
-  nextOffset = page.next_offset;
-  $("#count").textContent = `${displayed} table${displayed === 1 ? "" : "s"}${nextOffset != null ? " shown · more available" : ""}, largest first`;
-  const html = rows.map(r => {
-    const parts = r.table.split("."), t = parts.pop(), d = parts.pop(), p = parts.join(".");
-    const cols = r.matched_columns.slice(0, 4).map(c => hl(c, q)).join(", ") + (r.matched_column_count > 4 ? ` +${r.matched_column_count - 4}` : "");
-    return `<div class="r${r.table === current ? " sel" : ""}" data-fqn="${esc(r.table)}">
-      <div class="name"><span class="ds">${!scopeProject ? hl(p, q) + "." : ""}${!scopeDataset ? hl(d, q) + "." : ""}</span><b>${hl(t, q)}</b></div>
-      <div class="meta"><span>${bytes(r.bytes)}</span><span>${num(r.rows)} rows</span><span>${r.type === "VIEW" ? "view" : "full scan " + usd(r.full_scan_usd)}</span><span>${ago(r.modified)}</span></div>
-      ${cols ? `<div class="cols">${cols}</div>` : ""}</div>`;
-  }).join("");
-  if (offset) $("#list").insertAdjacentHTML("beforeend", html);
-  else $("#list").innerHTML = html || `<div class="empty">${q ? `No tables match “${esc(q)}” in this scope.` : "No tables in this catalog scope."}</div>`;
-  $("#more").hidden = nextOffset == null;
+    const rows = [];
+    let page, cursor = offset;
+    // Restore enough pages for the previously visible result, without partial
+    // DOM writes when a newer search or navigation has already won.
+    do {
+      page = await api("/api/search?q=" + encodeURIComponent(q) + "&offset=" + cursor + scopeQuery());
+      if (my !== seq) return;
+      rows.push(...page.items);
+      cursor = page.next_offset;
+    } while (cursor != null && rows.length < (prior?.shown || 0) && page.items.length);
+    displayed = (offset ? displayed : 0) + rows.length;
+    nextOffset = page.next_offset;
+    const coverage = page.inventory_tables ? ` · ${num(page.inventory_tables)} table${page.inventory_tables === 1 ? "" : "s"} searched by name only. Load schemas to search columns.` : "";
+    $("#count").textContent = `${displayed} table${displayed === 1 ? "" : "s"}${nextOffset != null ? " shown · more available" : ""}, largest first${coverage}`;
+    const html = rows.map(r => resultLink(r, q)).join("");
+    if (offset) $("#list").insertAdjacentHTML("beforeend", html);
+    else {
+      const focused = document.activeElement?.dataset?.fqn;
+      $("#list").innerHTML = html || `<div class="empty">${q ? `No tables match “${esc(q)}” in this scope.` : "No tables in this catalog scope."}</div>`;
+      if (focused) [...document.querySelectorAll(".r")].find(el => el.dataset.fqn === focused)?.focus({preventScroll:true});
+      listTop = prior?.top || 0;
+      $("#results").scrollTop = listTop;
+      if (detailKind === "table") highlightSchema(q);
+    }
+    $("#more").hidden = nextOffset == null;
+    savePlace();
   } catch (err) {
     if (my === seq) $("#count").textContent = err.message;
   } finally {
@@ -331,6 +502,29 @@ async function search(offset = 0) {
 }
 
 function depth(path) { return (path.match(/\./g) || []).length; }
+
+function highlightSchema(q) {
+  const jump = $("#jump-column");
+  if (!jump) return;
+  const term = q.toLowerCase();
+  let first, count = 0;
+  document.querySelectorAll("#schema-body tr").forEach(row => {
+    const cells = row.querySelectorAll(".field-name, .field-description");
+    const hit = !!term && [...cells].some(cell => cell.textContent.toLowerCase().includes(term));
+    if (hit || row.classList.contains("match")) {
+      cells.forEach(cell => { cell.innerHTML = hl(cell.textContent, q); });
+    }
+    row.classList.toggle("match", hit);
+    if (hit) { first ||= row; ++count; }
+  });
+  jump.hidden = !count;
+  jump.textContent = `Jump to first match (${num(count)})`;
+  jump.onclick = () => {
+    first.tabIndex = -1;
+    first.focus({preventScroll:true});
+    first.scrollIntoView({block:"center", inline:"nearest"});
+  };
+}
 
 function labelChips(labels) {
   const entries = Object.entries(labels || {});
@@ -376,9 +570,10 @@ function sampleSection(t) {
 
 async function openModel(fqn) {
   setPage("catalog"); detailKind = "model"; const my = ++viewSeq; ++renderSeq;
+  showPane(restoring?.pane || "detail");
   const dataset = fqn.slice(0, fqn.lastIndexOf(".")), project = dataset.slice(0, dataset.lastIndexOf("."));
   selectScope(project, dataset); current = fqn;
-  history.replaceState(null, "", "#model/" + encodeURIComponent(fqn));
+  visit("#model/" + encodeURIComponent(fqn));
   $("#detail").textContent = "Loading model…";
   try {
     const m = await api("/api/model?fqn=" + encodeURIComponent(fqn));
@@ -402,7 +597,7 @@ async function openProject(e) {
   try {
     const started = await submitRefresh({projects:[project], datasets:[]});
     if (started && my === viewSeq) overview(project);
-  } catch (err) { $("#project-error").textContent = err.message; }
+  } catch (err) { if (my === viewSeq) $("#project-error").textContent = err.message; }
 }
 
 // Declared keys, storage and lineage. Missing values are unknown, so their rows are omitted.
@@ -413,12 +608,16 @@ function detailsSection(t) {
     rows.push(["Foreign key", `${esc(fk.columns.map(c => c[0]).join(", "))} → ${esc(fk.references)} (${esc(fk.columns.map(c => c[1]).join(", "))})`]);
   const s = t.storage;
   if (s) {
-    const part = (label, active, longTerm) => active != null || longTerm != null
-      ? `${label} ${bytes((active || 0) + (longTerm || 0))} <span class="hint">(${bytes(active)} active, ${bytes(longTerm)} long-term)</span>` : "";
-    const logical = part("logical", s.active_logical, s.long_term_logical);
-    const physical = part("physical", s.active_physical, s.long_term_physical);
-    const travel = s.time_travel_physical ? ` · time travel ${bytes(s.time_travel_physical)}` : "";
-    if (logical || physical) rows.push(["Storage", [logical, physical].filter(Boolean).join(" · ") + travel]);
+    const part = (label, total, active, longTerm) => {
+      if (total == null && active == null && longTerm == null) return "";
+      const size = total ?? (active != null && longTerm != null ? active + longTerm : null);
+      const parts = [active != null && bytes(active) + " active", longTerm != null && bytes(longTerm) + " long-term"].filter(Boolean);
+      return `${label} ${size == null ? "total unknown" : bytes(size)}${parts.length ? ` <span class="hint">(${parts.join(", ")})</span>` : ""}`;
+    };
+    const logical = part("logical", s.total_logical, s.active_logical, s.long_term_logical);
+    const physical = part("physical", s.total_physical, s.active_physical, s.long_term_physical);
+    const travel = s.time_travel_physical != null ? "time travel " + bytes(s.time_travel_physical) : "";
+    if (logical || physical || travel) rows.push(["Storage", [logical, physical, travel].filter(Boolean).join(" · ")]);
   }
   if (t.base_table) rows.push([t.base_kind === "SNAPSHOT" ? "Snapshot of" : "Clone of", esc(t.base_table)]);
   if (t.external) rows.push(["External source", esc([t.external.sourceFormat, ...(t.external.sourceUris || []).slice(0, 3)].filter(Boolean).join(" · "))]);
@@ -434,7 +633,77 @@ function columnMetadata(metadata) {
   return Object.entries(metadata).map(([key, value]) => `<div><span class="hint">${esc(labels[key] || key)}:</span> ${esc(typeof value === "object" ? JSON.stringify(value) : value)}</div>`).join("");
 }
 
+// Drafts live in this tab only. Never send them to history, storage or the catalog.
+const drafts = new Map();
+const queryFields = ["query-days", "query-project", "query-scope", "query-rank"];
+
+function rememberEditor() {
+  const sql = $("#sql"), table = sql?.dataset.table;
+  if (!table) return;
+  const filters = Object.fromEntries(queryFields.map(id => [id, $("#" + id).value]));
+  const draft = {sql:sql.value === sql.defaultValue ? null : sql.value, filters,
+    start:sql.selectionStart, end:sql.selectionEnd, direction:sql.selectionDirection, scroll:sql.scrollTop,
+    focus:document.activeElement?.id, top:$("#detail").scrollTop};
+  drafts.set(table, draft);
+  return draft;
+}
+
+function restoreEditor(table, same) {
+  const draft = drafts.get(table);
+  if (!draft) return;
+  const sql = $("#sql");
+  if (draft.sql != null) sql.value = draft.sql;
+  for (const id of queryFields) $("#" + id).value = draft.filters[id];
+  if (same && (draft.focus === "sql" || queryFields.includes(draft.focus))) {
+    $("#" + draft.focus).focus({preventScroll:true});
+  }
+  sql.setSelectionRange(draft.start, draft.end, draft.direction);
+  sql.scrollTop = draft.scroll;
+  if (same) $("#detail").scrollTop = draft.top;
+}
+
+const quoted = name => "`" + name.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
+
+function exampleQuery(t) {
+  const base = `SELECT *\nFROM ${quoted(t.fqn)}`;
+  if (!t.require_partition_filter) return {sql:base + "\nLIMIT 10"};
+  const [kind, stored] = (t.partitioning || "").split(":");
+  const field = t.partition?.field || stored || (t.partition?.ingestion_time ? "_PARTITIONTIME" : null);
+  if (!field) return {sql:base + "\n-- Add the required partition filter here\nLIMIT 10",
+    hint:"The partition field is unknown. Load full metadata or add the required filter before estimating."};
+  const pseudo = field === "_PARTITIONTIME" || field === "_PARTITIONDATE";
+  const key = pseudo ? field : quoted(field);
+  const type = pseudo ? (field === "_PARTITIONTIME" ? "TIMESTAMP" : "DATE") : t.columns.find(c => c.path === field)?.type;
+  let predicate = key + " IS NOT NULL", hint = "The example includes all non-null partitions.";
+  if ((t.partition?.kind || kind) === "RANGE") {
+    const {start, end, interval} = t.partition?.range || {};
+    // Keep integer partition boundaries exact beyond JavaScript's safe integer range.
+    if ([start,end,interval].every(n => /^-?\d+$/.test(String(n))) && BigInt(interval) > 0n && BigInt(end) > BigInt(start)) {
+      const next = BigInt(start) + BigInt(interval);
+      predicate = `${key} >= ${start} AND ${key} < ${next < BigInt(end) ? next : end}`;
+      hint = "The example selects the first integer partition.";
+    }
+  } else if (type === "DATE") {
+    predicate = `${key} BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY) AND CURRENT_DATE()`;
+    hint = "The example covers today and the previous six days in UTC.";
+  } else if (type === "TIMESTAMP" || type === "DATETIME") {
+    predicate = `${key} >= ${type}_SUB(CURRENT_${type}(), INTERVAL 7 DAY) AND ${key} < CURRENT_${type}()`;
+    hint = "The example covers the past seven days in UTC.";
+  }
+  return {sql:`${base}\nWHERE ${predicate}\nLIMIT 10`, hint};
+}
+
+function viewSection(t) {
+  if (!t.view_sql && !t.materialized_view) return "";
+  return `<details class="view-definition"><summary>Saved view definition</summary>
+    ${t.view_sql ? `<pre>${esc(t.view_sql)}</pre><button id="copy-view">Copy SQL</button> <span id="copy-status" role="status" class="hint"></span>` : ""}
+    ${t.materialized_view ? `<h3>Materialized view settings and status</h3><pre>${esc(JSON.stringify(t.materialized_view, null, 2))}</pre>` : ""}
+  </details>`;
+}
+
 function renderTable(t) {
+  const same = $("#sql")?.dataset.table === t.fqn;
+  if (same) rememberEditor();
   const view = viewSeq, render = ++renderSeq;
   const active = () => view === viewSeq && render === renderSeq && current === t.fqn;
   const maxScan = Math.max(1, ...t.columns.map(c => c.scan_bytes || 0));
@@ -442,16 +711,19 @@ function renderTable(t) {
   const hasDesc = t.columns.some(c => c.description);  // public datasets rarely have any
   const hasMetadata = t.columns.some(c => c.metadata && Object.keys(c.metadata).length);
   const fullUsd = t.full_scan_usd;
+  const example = exampleQuery(t);
   const tableDataset = t.dataset || t.fqn.slice(0, t.fqn.lastIndexOf("."));
   const tableProject = tableDataset.slice(0, tableDataset.lastIndexOf("."));
   $("#detail").innerHTML = `${crumbs(tableProject, tableDataset)}
-    <h2>${esc(t.fqn)}</h2>
+    <h2 tabindex="-1">${esc(t.fqn)}</h2>
+    <div id="table-status" role="status" class="err"></div>
     <div class="chips">
       <span class="chip">${esc(t.type)}</span>
       <span class="chip num">${num(t.num_rows)} rows</span>
       <span class="chip num">${bytes(t.num_bytes)}</span>
       <span class="chip cost" title="US on-demand scan estimate including the billing minimum; excludes free tier and discounts">full scan ${usd(fullUsd)}</span>
       <span class="chip" title="${esc(t.modified)}">modified ${ago(t.modified)}</span>
+      <span class="chip" title="${esc(t.harvested_at)}">harvested ${localTime(t.harvested_at)}</span>
       ${t.partitioning ? `<span class="chip">partitioned ${esc(t.partitioning)}${t.num_partitions != null ? ` · ${num(t.num_partitions)} partitions` : ""}</span>` : ""}
       ${t.require_partition_filter ? `<span class="chip cost">partition filter required</span>` : ""}
       ${t.clustering ? `<span class="chip">clustered ${esc(t.clustering)}</span>` : ""}
@@ -463,24 +735,26 @@ function renderTable(t) {
     ${t.description ? `<p class="desc">${esc(t.description)}</p>` : ""}
     ${(t.notes || []).length ? `<ul class="notes">${t.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
     ${t.metadata_level === "inventory" ? '<p class="notes">Inventory only: schemas and view SQL have not been loaded. Column searches do not cover this table.</p><button id="load-metadata">Load full table metadata · free</button><span id="metadata-error" class="err"></span>' : ""}
-    ${detailsSection(t)}
+    ${viewSection(t)}${detailsSection(t)}
     ${t.partition?.ingestion_time ? '<p class="notes">Ingestion-time partitioning uses the virtual _PARTITIONTIME column (and _PARTITIONDATE for daily partitions). It is not a stored schema column.</p>' : ""}
     ${t.partition?.range ? `<p class="hint">Partition range: ${esc(t.partition.range.start)} to ${esc(t.partition.range.end)} (exclusive), interval ${esc(t.partition.range.interval)}.</p>` : ""}
 
     <h3>Schema <span class="hint">${t.metadata_level === "inventory" ? "not loaded" : `${t.columns.length} column paths`}</span>
+      <button id="jump-column" hidden>Jump to first match</button>
       ${t.type === "TABLE" && t.metadata_level !== "inventory" ? `<button id="costs">${hasCosts ? "Refresh" : "Compute"} column costs</button><span class="hint">one free dry run per top-level column</span>` : ""}</h3>
     ${(t.cost_warnings || []).map(w => `<p class="hint">${esc(w)}</p>`).join("")}
     ${receiptHtml(t.receipt)}
-    <table><thead><tr><th>Column</th><th>Type</th><th>Mode</th><th>Scan cost</th>${hasDesc ? "<th>Description</th>" : ""}${hasMetadata ? "<th>Field metadata</th>" : ""}</tr></thead><tbody>
+    <div class="schema-scroll" role="region" aria-label="Table schema" tabindex="0">
+    <table><thead><tr><th>Column</th><th>Type</th><th>Mode</th><th>Scan cost</th>${hasDesc ? "<th>Description</th>" : ""}${hasMetadata ? "<th>Field metadata</th>" : ""}</tr></thead><tbody id="schema-body">
     ${t.columns.map(c => {
       const parts = c.path.split("."), leaf = parts.pop();
       const pre = parts.length ? `<span class="p">${esc(parts.join("."))}.</span>` : "";
       const bar = c.scan_bytes != null ? `<span class="bar" style="width:${Math.max(2, 120 * c.scan_bytes / maxScan)}px"></span><span class="num">${bytes(c.scan_bytes)}</span>` : "";
       const tag = (c.policy_tags || []).length ? ` <span class="tag" title="${esc(c.policy_tags.join("\n"))}">policy tag</span>` : "";
       const roles = [c.partition_column ? `partition · ${esc(t.partition?.kind || "")}` : "", c.clustering_order ? `cluster ${c.clustering_order}` : "", c.primary_key ? "primary key" : "", c.foreign_key ? "foreign key" : ""].filter(Boolean).map(r => `<span class="role-tag">${r}</span>`).join("");
-      return `<tr><td class="path" style="padding-left:${8 + 14 * depth(c.path)}px">${pre}${esc(leaf)}${tag}${roles}</td><td class="type">${esc(c.type)}</td>
-        <td class="type">${esc(c.mode)}</td><td class="cost">${bar}</td>${hasDesc ? `<td>${esc(c.description)}</td>` : ""}${hasMetadata ? `<td>${columnMetadata(c.metadata)}</td>` : ""}</tr>`;
-    }).join("")}</tbody></table>
+      return `<tr><td class="path" style="padding-left:${8 + 14 * depth(c.path)}px"><span class="field-name">${pre}${esc(leaf)}</span>${tag}${roles}</td><td class="type">${esc(c.type)}</td>
+        <td class="type">${esc(c.mode)}</td><td class="cost">${bar}</td>${hasDesc ? `<td class="field-description">${esc(c.description)}</td>` : ""}${hasMetadata ? `<td>${columnMetadata(c.metadata)}</td>` : ""}</tr>`;
+    }).join("")}</tbody></table></div>
 
     <h3>Preview ${["TABLE", "SNAPSHOT"].includes(t.type) ? `<button id="prev">${t.preview_sampled_at ? "Refresh sample" : "Load 10 rows"}</button>` : ""}<span class="hint">saves up to 10 rows locally · tabledata.list · free</span></h3><div id="prevout">${sampleSection(t)}</div>
     ${policiesSection(t)}${recommendationsSection(t.recommendations)}
@@ -492,20 +766,38 @@ function renderTable(t) {
       <label>Rank by<select id="query-rank"><option value="billed_bytes">Billed bytes</option><option value="slot_ms">Slot time</option></select></label>
       <button id="load-queries">Load top queries</button></div>
     <p class="hint">Uses existing credentials. Searches the job project where queries ran, which may differ from the table's project. Project-wide visibility requires permission to see other users' job metadata.</p><div id="queries-out"></div>
-    <h3>Cost guard <span class="hint">paste SQL, see what it would scan · dry run · free, nothing executes</span></h3>
-    <textarea id="sql" spellcheck="false" maxlength="100000">SELECT *\nFROM \`${esc(t.fqn.replace(/\\/g, "\\\\").replace(/`/g, "\\`"))}\`\nLIMIT 10</textarea>
+    <h3>Cost guard <span class="hint">Check a query with a dry run. The SQL never executes.</span></h3>
+    ${example.hint ? `<p class="hint">${esc(example.hint)} Edit the predicate to fit your query. LIMIT does not cap bytes scanned.</p>` : ""}
+    <textarea id="sql" aria-label="SQL draft" data-table="${esc(t.fqn)}" spellcheck="false" maxlength="100000">${esc(example.sql)}</textarea>
     <div><button id="est">Estimate</button></div>
     <div id="estout" class="est"></div>`;
 
+  restoreEditor(t.fqn, same);
+  highlightSchema($("#q").value.trim());
+  if ($("#copy-view")) $("#copy-view").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(t.view_sql);
+      if (active()) $("#copy-status").textContent = "SQL copied.";
+    } catch {
+      if (active()) $("#copy-status").textContent = "Clipboard unavailable. Select and copy the SQL above.";
+    }
+  };
   if ($("#load-metadata")) $("#load-metadata").onclick = async e => {
     e.target.disabled = true;
-    try { const updated = await api("/api/load-metadata", {fqn:t.fqn}); if (active()) renderTable(updated); }
+    try {
+      const updated = await api("/api/load-metadata", {fqn:t.fqn});
+      if (!active()) return;
+      renderTable(updated);
+      search(0, place());
+      loadStats();
+      loadCatalog();
+    }
     catch (err) { if (active()) { $("#metadata-error").textContent = err.message; e.target.disabled = false; } }
   };
   $("#est").onclick = estimate;
   let querySeq = 0;
   const invalidateQueries = () => { ++querySeq; $("#queries-out").textContent = ""; $("#load-queries").disabled = false; };
-  for (const id of ["query-days", "query-project", "query-scope", "query-rank"]) $("#" + id).oninput = invalidateQueries;
+  for (const id of queryFields) $("#" + id).oninput = invalidateQueries;
   $("#load-queries").onclick = async () => {
     const mine = ++querySeq, stillActive = () => active() && mine === querySeq;
     const days = Number($("#query-days").value);
@@ -561,28 +853,61 @@ async function estimate() {
     const price = r.usd_on_demand_range;
     const cost = !price ? "unknown" : price.min == null ? `up to ${usd(price.max)}` : price.min === price.max ? usd(price.max) : `${usd(price.min)}–${usd(price.max)}`;
     out.innerHTML = `<span class="big num">${r.bytes == null ? "Unknown scan size" : bytes(r.bytes)}</span> · ${esc(r.estimate_status)} · <b>${cost}</b>
-      <span class="chip free">dry run · free</span><br><span class="hint">${esc(r.price_basis)}<br>
+      ${r.receipt?.free === true ? '<span class="chip free">dry run · free</span>' : '<span class="chip">Free status unconfirmed</span>'}<br><span class="hint">${esc(r.price_basis)}<br>
       Reported tables${r.referenced_tables_complete ? "" : " (may be incomplete)"}: ${r.referenced_tables.map(esc).join(", ") || "none reported"}<br>
       ${r.warnings.map(esc).join("<br>")}</span>${receiptHtml(r.receipt)}`;
   } catch (err) { if (active()) out.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
 }
 
-async function open(fqn) {
+async function open(fqn, reload = false) {
+  const same = detailKind === "table" && current === fqn && $("#sql")?.dataset.table === fqn;
   setPage("catalog");
   detailKind = "table";
-  const my = ++viewSeq;
-  ++renderSeq;
+  showPane(restoring?.pane || (reload && same ? mobilePane : "detail"));
+  if (!same) { ++viewSeq; ++renderSeq; }
+  const my = ++tableRequest, view = viewSeq, render = renderSeq;
+  const active = () => my === tableRequest && view === viewSeq && render === renderSeq;
   current = fqn;
-  document.querySelectorAll(".r").forEach(el => el.classList.toggle("sel", el.dataset.fqn === fqn));
-  history.replaceState(null, "", "#" + encodeURIComponent(fqn));
-  $("#detail").textContent = "Loading…";
-  try { const t = await api("/api/table?fqn=" + encodeURIComponent(fqn)); if (my === viewSeq) renderTable(t); }
-  catch (err) { if (my === viewSeq) $("#detail").innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  document.querySelectorAll(".r").forEach(el => {
+    const selected = el.dataset.fqn === fqn;
+    el.classList.toggle("sel", selected);
+    el.setAttribute("aria-current", selected ? "page" : "false");
+  });
+  visit("#" + encodeURIComponent(fqn));
+  if (!same) $("#detail").textContent = "Loading " + fqn + "…";
+  try {
+    const t = await api("/api/table?fqn=" + encodeURIComponent(fqn));
+    if (active()) {
+      renderTable(t);
+      if (!same || !reload) {
+        $("#detail").scrollTop = 0;
+        $("#detail h2").focus({preventScroll:true});
+      }
+    }
+  } catch (err) {
+    if (!active()) return;
+    if (same) $("#table-status").textContent = "Showing the previous table details. " + err.message;
+    else $("#detail").innerHTML = `<div class="err">${esc(err.message)}</div>`;
+  }
+}
+
+function costSummary(r) {
+  const complete = r.complete === true && r.billed_bytes != null && !r.truncated && !r.unreachable?.length && !r.missing_billed_jobs;
+  if (complete) return `<div class="report-total num">${num(r.job_count)} jobs · ${bytes(r.billed_bytes)} billed · ${usd(r.usd_on_demand)}</div>
+    ${!r.job_count ? '<div class="receipt">✓ No jobs returned for this identity, project and window.</div>' : ""}`;
+  const reasons = [];
+  if (r.unreachable?.length) reasons.push("Usage is unknown in " + esc(r.unreachable.join(", ")) + ".");
+  if (r.truncated) reasons.push(`Only the newest ${num(r.job_count)} jobs were returned.`);
+  if (r.missing_billed_jobs) reasons.push(`${num(r.missing_billed_jobs)} query jobs have no reported billing data.`);
+  return `<div class="report-total num">Window total unknown</div>
+    <div class="notes"><strong>Incomplete history.</strong> ${reasons.join(" ")}
+    ${!r.job_count ? "No jobs were returned from reachable locations." : num(r.job_count) + " jobs listed."}
+    ${r.known_billed_jobs ? `Known subtotal · ${bytes(r.known_billed_bytes)} billed across ${num(r.known_billed_jobs)} query jobs.` : ""}</div>`;
 }
 
 async function costReport(hours = 24) {
   setPage("report");
-  history.replaceState(null, "", "#cost-report");
+  visit("#cost-report");
   detailKind = "report";
   const my = ++viewSeq;
   ++renderSeq;
@@ -595,13 +920,13 @@ async function costReport(hours = 24) {
     const windows = [[24, "24 hours"], [168, "7 days"], [720, "30 days"], [4320, "180 days"]];
     $("#detail").innerHTML = `<h2>Cost report · ${esc(r.project)}</h2>
       <div class="chips">${windows.map(([h, label]) => `<button data-hours="${h}"${h === r.hours ? " disabled" : ""}>${label}</button>`).join("")}</div>
-      <div class="report-total num">${r.job_count} jobs · ${r.billed_bytes == null ? "billed bytes unknown" : `${bytes(r.billed_bytes)} billed`} · ${usd(r.usd_on_demand)}</div>
+      ${costSummary(r)}
       <div class="hint">${esc(new Date(r.since).toLocaleString())} – ${esc(new Date(r.until).toLocaleString())}<br>${esc(r.source)}<br>${esc(r.price_basis)}${r.warnings.length ? "<br>" + r.warnings.map(esc).join("<br>") : ""}</div>
-      <h3>Top offending queries</h3><div class="toolbar"><label>Compare<select id="offender-mode"><option value="groups">Repeated queries combined</option><option value="runs">Individual runs</option></select></label><label>Rank by<select id="offender-rank"><option value="bytes">Billed bytes / scan cost</option><option value="slots">Slot time</option><option value="runs">Execution count</option></select></label></div><p class="hint">Top 20 within the scanned history. Repeated queries match exact SQL, including formatting and literals. Slot time helps identify heavy capacity workloads; scan list prices are not your invoice.</p><div id="offenders"></div>
+      <h3>Top queries by usage</h3><div class="toolbar"><label>Compare<select id="offender-mode"><option value="groups">Repeated queries combined</option><option value="runs">Individual runs</option></select></label><label>Rank by<select id="offender-rank"><option value="bytes">Billed bytes / scan cost</option><option value="slots">Slot time</option><option value="runs">Execution count</option></select></label></div><p class="hint">Top 20 within the scanned history. Repeated queries match exact SQL, including formatting and literals. Slot time helps identify heavy capacity workloads; scan list prices are not your invoice.</p><div id="offenders"></div>
       ${r.jobs.length ? `<h3>Jobs</h3><p class="hint">Show query fetches SQL on demand using the free jobs API. It does not execute or save the query.</p><div class="scroll"><table><thead><tr><th>Created</th><th>Job</th><th>Type</th><th>State</th><th>Billed</th><th>List price</th><th>Cache</th><th>Query</th></tr></thead><tbody>
         ${r.jobs.map((j, i) => `<tr><td>${esc(new Date(j.created).toLocaleString())}</td><td class="path">${esc(j.job_id)}</td><td>${esc(j.statement_type || j.type)}</td><td>${esc(j.state)}</td>
           <td class="num">${bytes(j.billed_bytes)}</td><td class="num">${usd(j.usd_on_demand)}</td><td>${j.cache_hit ? "hit" : ""}</td><td>${j.type === "query" ? `<button data-report-query="${i}">Show query</button>` : "—"}</td></tr>${j.type === "query" ? `<tr id="report-query-row-${i}" hidden><td colspan="8"><div id="report-query-${i}"></div></td></tr>` : ""}`).join("")}</tbody></table></div>`
-        : `<div class="receipt">✓ No jobs: nothing you ran in this project during this window could have been billed.</div>`}`;
+        : ""}<p><button data-saved-reports>Browse saved reports</button></p>`;
     $("#detail").querySelectorAll("[data-hours]").forEach(b => b.onclick = () => costReport(Number(b.dataset.hours)));
     const rank = () => renderCostRanking(r, my);
     $("#offender-mode").onchange = rank; $("#offender-rank").onchange = rank; rank();
@@ -612,6 +937,13 @@ async function costReport(hours = 24) {
   } catch (err) { if (my === viewSeq) $("#detail").innerHTML = `<div class="err">${esc(err.message)}</div>`; }
 }
 
+function rankedMetric(g, kind) {
+  const missing = kind === "bytes" ? g.unknown_billed : g.unknown_slots;
+  if (missing === g.executions) return "Unknown";
+  const value = kind === "bytes" ? bytes(g.known_billed_bytes) : num(g.known_slot_ms / 1000);
+  return value + (missing ? ` + ${num(missing)} unknown` : "");
+}
+
 function renderCostRanking(report, view) {
   const groups = $("#offender-mode").value !== "runs";
   const rows = groups ? [...(report.query_groups || [])] : report.jobs.filter(j => j.type === "query" && !j.parent_job_id).map(j => ({
@@ -620,7 +952,7 @@ function renderCostRanking(report, view) {
   const field = {slots:"known_slot_ms",runs:"executions"}[$("#offender-rank").value] || "known_billed_bytes";
   rows.sort((a,b) => b[field] - a[field]);
   const top = rows.slice(0,20), generation = ++renderSeq;
-  $("#offenders").innerHTML = top.length ? `<div class="scroll"><table><thead><tr><th>Rank / representative job</th><th>Runs</th><th>Total billed</th><th>Scan list price</th><th>Slot seconds</th><th>SQL</th></tr></thead><tbody>${top.map((g,i) => `<tr><td>${i+1}. <code>${esc(g.representative.job_id)}</code>${groups && g.grouped === false ? '<br><small>SQL unavailable; ungrouped</small>' : ""}</td><td>${num(g.executions)}</td><td>${bytes(g.known_billed_bytes)}${g.unknown_billed ? ` + ${g.unknown_billed} unknown` : ""}</td><td>${usd(g.usd_on_demand)}</td><td>${num(g.known_slot_ms / 1000)}${g.unknown_slots ? ` + ${g.unknown_slots} unknown` : ""}</td><td><button data-offender="${i}">Show query</button></td></tr><tr id="report-query-row-top-${generation}-${i}" hidden><td colspan="6"><div id="report-query-top-${generation}-${i}"></div></td></tr>`).join("")}</tbody></table></div>` : '<p class="hint">No query jobs in the scanned history.</p>';
+  $("#offenders").innerHTML = top.length ? `<div class="scroll"><table><thead><tr><th>Rank / representative job</th><th>Runs</th><th>Total billed</th><th>Scan list price</th><th>Slot seconds</th><th>SQL</th></tr></thead><tbody>${top.map((g,i) => `<tr><td>${i+1}. <code>${esc(g.representative.job_id)}</code>${groups && g.grouped === false ? '<br><small>SQL unavailable; ungrouped</small>' : ""}</td><td>${num(g.executions)}</td><td>${rankedMetric(g, "bytes")}</td><td>${usd(g.usd_on_demand)}</td><td>${rankedMetric(g, "slots")}</td><td><button data-offender="${i}">Show query</button></td></tr><tr id="report-query-row-top-${generation}-${i}" hidden><td colspan="6"><div id="report-query-top-${generation}-${i}"></div></td></tr>`).join("")}</tbody></table></div>` : '<p class="hint">No query jobs in the scanned history.</p>';
   $("#offenders").querySelectorAll("[data-offender]").forEach(button => {
     const i = Number(button.dataset.offender);
     button.onclick = () => showReportQuery(top[i].representative, `top-${generation}-${i}`, button, view);
@@ -657,6 +989,9 @@ $("#app-menu").addEventListener("click", e => { const b = e.target.closest("[dat
 $("#refresh-banner").addEventListener("click", () => refreshPage());
 $("#all-tables").onclick = () => overview();
 function navigateCatalog(e) {
+  const saved = e.target.closest("[data-report-id]");
+  if (saved) return savedReport(saved.dataset.reportId);
+  if (e.target.closest("[data-saved-reports]")) return savedReportsPage();
   const model = e.target.closest("[data-model]"), table = e.target.closest("[data-open-table]");
   if (model) return openModel(model.dataset.model);
   if (table) return open(table.dataset.openTable);
@@ -687,25 +1022,79 @@ $("#refresh-catalog").onclick = async e => {
   try { await reloadCatalog(); }
   finally { e.target.disabled = false; }
 };
-$("#q").addEventListener("input", () => { ++seq; nextOffset = null; $("#more").hidden = true; clearTimeout(timer); timer = setTimeout(search, 150); });
+$("#mobile-projects").onclick = () => {
+  showPane(mobilePane === "projects" ? "results" : "projects");
+  savePlace();
+};
+$("#mobile-toggle").onclick = () => {
+  showPane(mobilePane === "detail" ? "results" : "detail");
+  const target = mobilePane === "detail" ? $("#detail h2") : $(".r.sel");
+  if (target) { target.tabIndex = target.matches("h2") ? -1 : 0; target.focus({preventScroll:true}); }
+  savePlace();
+};
+$("#q").addEventListener("input", () => {
+  showPane("results");
+  ++seq; nextOffset = null; $("#more").hidden = true; clearTimeout(timer); timer = setTimeout(search, 150);
+});
 $("#more").onclick = () => { if (nextOffset != null) search(nextOffset); };
-$("#list").addEventListener("click", e => { const r = e.target.closest(".r"); if (r) open(r.dataset.fqn); });
+$("#list").addEventListener("click", e => {
+  const link = e.target.closest("a.r");
+  if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  open(link.dataset.fqn);
+});
+for (const id of ["#results", "#browser"]) $(id).addEventListener("scroll", () => {
+  clearTimeout(scrollTimer);
+  scrollTimer = setTimeout(savePlace, 180);
+});
 document.addEventListener("keydown", e => { if (appPage === "catalog" && e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") { e.preventDefault(); $("#q").focus(); } });
 
 async function loadStats() {
   const my = ++statsSeq;
   try {
     const s = await api("/api/stats");
-    if (my === statsSeq) $("#stats").textContent = `${s.datasets} datasets · ${num(s.tables)} tables${s.routines ? ` · ${num(s.routines)} routines` : ""} · ${bytes(s.bytes)} · harvested ${ago(s.harvested_at)}`;
+    if (my === statsSeq) $("#stats").textContent = `${s.datasets} datasets · ${num(s.tables)} tables${s.routines ? " · " + coverageLabel("routines", s.routines, s.routines_complete) : ""} · ${sizeSummary(s)} · harvested ${ago(s.harvested_at)}`;
   } catch (err) { if (my === statsSeq) $("#stats").textContent = err.message; }
 }
+function routeLocation() {
+  const hash = location.hash || "#";
+  if (activeHash === hash) return; // A traversal can fire both popstate and hashchange.
+  clearTimeout(timer);
+  clearTimeout(scrollTimer);
+  ++seq;
+  activeHash = hash;
+  const saved = history.state?.sounding ? history.state : {};
+  restoring = saved;
+  $("#q").value = saved.query || "";
+  scopeProject = saved.project || ""; scopeDataset = saved.dataset || "";
+  if (saved.reportFilters) reportFilters = saved.reportFilters;
+  try {
+    if (hash.startsWith("#project/")) overview(decodeURIComponent(hash.slice(9)));
+    else if (hash.startsWith("#dataset/")) openDataset(decodeURIComponent(hash.slice(9)));
+    else if (hash.startsWith("#model/")) openModel(decodeURIComponent(hash.slice(7)));
+    else if (hash === "#cost-report") reportPage();
+    else if (hash === "#query-reports") savedReportsPage();
+    else if (hash.startsWith("#query-report/")) savedReport(decodeURIComponent(hash.slice(14)));
+    else if (hash === "#docs") docsPage();
+    else if (hash === "#refresh") {
+      setPage("refresh"); detailKind = "refresh"; const my = ++viewSeq;
+      catalogReady.then(() => { if (my === viewSeq) refreshPage(); });
+    } else if (hash === "#") overview();
+    else {
+      const table = decodeURIComponent(hash.slice(1));
+      selectScope(scopeProject, scopeDataset);
+      open(table);
+    }
+    $("#browser").scrollTop = saved.treeTop || 0;
+  } catch {
+    $("#detail").textContent = "This link is invalid. Select a table from the catalog.";
+  } finally {
+    restoring = null;
+  }
+}
+window.addEventListener("popstate", routeLocation);
+window.addEventListener("hashchange", routeLocation);
 loadStats();
 const catalogReady = loadCatalog();
 pollRefresh();
-if (location.hash.startsWith("#project/")) overview(decodeURIComponent(location.hash.slice(9)));
-else if (location.hash.startsWith("#dataset/")) openDataset(decodeURIComponent(location.hash.slice(9)));
-else if (location.hash.startsWith("#model/")) openModel(decodeURIComponent(location.hash.slice(7)));
-else if (location.hash === "#cost-report") reportPage();
-else if (location.hash === "#docs") docsPage();
-else if (location.hash === "#refresh") { setPage("refresh"); detailKind = "refresh"; const my = ++viewSeq; catalogReady.then(() => { if (my === viewSeq) refreshPage(); }); }
-else { search(); if (location.hash.length > 1) open(decodeURIComponent(location.hash.slice(1))); }
+routeLocation();

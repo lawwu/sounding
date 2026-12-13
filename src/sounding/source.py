@@ -41,6 +41,12 @@ def _int(value) -> int | None:
     return None if value is None else int(value)
 
 
+def slot_ms(stats: dict) -> int | None:
+    """Use query-level slot time when available, including a reported zero."""
+    value = (stats.get("query") or {}).get("totalSlotMs")
+    return _int(stats.get("totalSlotMs") if value is None else value)
+
+
 def _ms(value) -> dt.datetime | None:
     return None if value is None else dt.datetime.fromtimestamp(int(value) / 1000, dt.UTC)
 
@@ -153,7 +159,7 @@ def job_record(job, *, include_sql: bool = False) -> dict:
         "state": status.get("state"), "statement_type": query.get("statementType"),
         "error_reason": (status.get("errorResult") or {}).get("reason"), "cache_hit": query.get("cacheHit"),
         "processed_bytes": _int(query.get("totalBytesProcessed")), "billed_bytes": _int(query.get("totalBytesBilled")),
-        "slot_ms": _int(query.get("totalSlotMs", stats.get("totalSlotMs"))),
+        "slot_ms": slot_ms(stats),
         "referenced_tables": sorted({ref for r in (query.get("referencedTables") or []) + (query.get("referencedLogicalViews") or []) if (ref := _ref(r)) is not None}),
         "destination_table": _ref(destination),
         # query results land in a hidden, expiring dataset unless the job named a destination
@@ -183,6 +189,7 @@ def job_pages(project: str, since: dt.datetime, until: dt.datetime, *, client: b
     integer(page_size, "page_size", 1, 1000)
     for page in client.list_jobs(project=project, page_size=page_size, timeout=30, all_users=all_users, min_creation_time=since, max_creation_time=until).pages:
         jobs, other = [], 0
+        unreachable = set((page._raw_page or {}).get("unreachable") or [])
         for job in page:
             if job.job_type != "query":
                 other += 1
@@ -192,6 +199,7 @@ def job_pages(project: str, since: dt.datetime, until: dt.datetime, *, client: b
             if record["child_jobs"]:
                 # BigQuery rejects all_users together with a parent job; a script's children list without it
                 for children in client.list_jobs(project=project, page_size=page_size, timeout=30, parent_job=job.job_id).pages:
+                    unreachable.update((children._raw_page or {}).get("unreachable") or [])
                     jobs.extend(job_record(child, include_sql=include_sql) for child in children if child.job_type == "query")
-        yield {"jobs": jobs, "other_jobs": other, "unreachable": sorted((page._raw_page or {}).get("unreachable", [])),
+        yield {"jobs": jobs, "other_jobs": other, "unreachable": sorted(unreachable),
                "receipt": free_api_receipt("jobs.list")}

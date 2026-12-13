@@ -38,7 +38,10 @@ free dry run or its reported bytes exceed the chosen cap. An unknown byte estima
 is not a zero-cost claim; execution still requires explicit opt-in and BigQuery's
 byte cap. The cap bounds on-demand scan bytes, not capacity/slot charges. After a
 query is submitted, its job identity and available billing evidence must survive a
-result-read or local-save failure. See [cost receipts](../README.md#cost-receipts)
+result-read, conversion, client cleanup or local-save failure. A lost submission
+response or interrupted submission retains
+the client-generated job ID and reports uncertain submission. A definite rejection
+retains the free preview receipt. No path submits a replacement automatically. See [cost receipts](../README.md#cost-receipts)
 and [workload scans](../README.md#find-queries-worth-optimizing).
 
 ## Refresh lifecycle
@@ -89,7 +92,13 @@ imports from the CLI or another server after the local worker finishes. It rerea
 the checkpoint after acquiring an apparently abandoned lock, because the owner
 could have completed between the initial read and the lock check. An unreadable
 checkpoint gives an actionable recovery message even when a prior local result is
-cached, and is never silently resumed. A request rejected before publishing a
+cached, and is never silently resumed. Validate requested targets, mode, boolean
+options and filter patterns before reusing saved discovery. Discovered dataset
+names must belong to their requested project, including when the original request
+used a project number. Record number-to-ID mappings for filtering, deduplication
+and checkpoint validation. Before reading tables on behalf of a saved alias,
+verify it with the original project number. The resume control shows the saved
+row-sample setting. A request rejected before publishing a
 checkpoint cannot replace the saved import's identity or resume targets, whether
 it was blocked by another worker or submitted with mismatched resume options.
 Its error is reported separately as `submission_error`; the browser shows that
@@ -111,26 +120,26 @@ that same import ID and attempt start time, including when its final save failed
 | 5. Transient retry | `Job._retry`: bounded attempt loop and `retries` | Running → wait → retry, at most three attempts. Permanent failures finish immediately. Retries stay within the same target and options; item counters include work attempted across retries. | `test_compact_inventory.py`: transient retry and resume skips |
 | 6. Browser refresh submission | `ui.js`: `refreshFlow.submission`, `submitRefresh` | Idle → submitting → idle, with the server result kept separately in `refreshState`. Start, resume and open-project share one gate, including across navigation. A failed POST response triggers a status read because the server may have accepted it. | `ui.test.cjs`: shared submission gate, scope forwarding, project opening |
 | 7. Browser refresh observation | `refreshFlow.polling`, generation, timer, imported/completed keys | Idle → reading → active polling, terminal reconciliation or retry delay. Only one poll runs; pre-submission responses cannot replace a new job. Completion reloads once per observed attempt, including resumed imports with the same ID. | `ui.test.cjs`: old poll rejection, resumed completion, truthful progress |
-| 8. Navigation and detail ownership | `ui.js`: `appPage`, `detailKind`, scope, `current`, `viewSeq`, URL hash | Catalog overview/dataset/table/model ↔ report/refresh/docs. Starting navigation invalidates prior detail requests. Background refresh progress never replaces the current page. | `ui.test.cjs`: late table, dataset, model, report and SQL responses |
+| 8. Navigation and detail ownership | `ui.js`: `visit`, `routeLocation`, `viewSeq`, `renderSeq`, `tableRequest` | Catalog overview/dataset/table/model ↔ report/refresh/docs. Starting navigation invalidates prior detail requests. Background refresh progress never replaces the current page. A new recommendation render invalidates older responses for the same project. History restores scope, query and list position. | `ui.test.cjs`: late table, dataset, model, report and SQL responses |
 | 9. Search and pagination | `search`, input debounce, `seq`, `nextOffset`, `displayed` | Query/scope change → first page → more pages or exhausted; request failure retains a retry path. Scope/query changes invalidate outstanding pages before the debounce fires. | `ui.test.cjs`: scope changes, pagination and stale responses; `test_catalog.py` |
 | 10. Hierarchy and statistics reload | `loadCatalog`, `loadStats`, `browseSeq`, `statsSeq`, `reloadCatalog` | Loading → loaded/error, with latest request winning separately for each resource. A reload started on one view cannot reopen a different view selected while it waited. | `ui.test.cjs`: stale counts/errors and reload during navigation |
 | 11. Table actions | `renderTable` closure: view, render and table identity; disabled buttons | Ready → loading metadata/sample/costs → updated or retryable error. Responses may update only their originating render. Navigation or replacement renders invalidate prior actions. | `ui.test.cjs`: late sample, costs and hydration; backend persistence guards below |
-| 12. Cost guard editor | `estimate`, `estimateSeq`, `renderSeq`, SQL input | Editable → estimating → estimate/error. Editing SQL or changing the render invalidates pending estimates. Missing evidence displays unknown cost. | `ui.test.cjs`: out-of-order estimates, input edits, unknown values |
+| 12. Cost guard editor | `estimate`, `estimateSeq`, `renderSeq`, SQL input | Editable → estimating → estimate/error. Editing SQL or changing the render invalidates pending estimates. A same-table update preserves draft, focus, selection and filters in tab memory. Only a confirmed receipt gets the free badge. | `ui.test.cjs`: out-of-order estimates, input edits, unknown values |
 | 13. Table query history and inspection | `renderTable`: `querySeq`, filter inputs, nested job handlers | Filters → history loading → results/error → job inspection. Filter changes invalidate both history and nested SQL requests. SQL is fetched only on explicit inspection. | `ui.test.cjs`, `test_table_queries.py` |
-| 14. Cost report and query disclosure | `costReport`, `renderCostRanking`, `showReportQuery`: view, generation, `dataset.loaded`, hidden rows | Report loading → results/error; local ranking changes; query unloaded → loading → shown ↔ hidden, or retryable error. Loaded SQL is reused only in that rendered report. | `ui.test.cjs`, `test_bq.py`: grouping, ranking, explicit disclosure and navigation |
+| 14. Cost report and query disclosure | `costReport`, `renderCostRanking`, `showReportQuery`: view, generation, `dataset.loaded`, hidden rows | Report loading → results/error; local ranking changes; query unloaded → loading → shown ↔ hidden, or retryable error. Loaded SQL is reused only in that rendered report. If any page has unreachable regions, the response is truncated or query billing data is missing, the window total stays unknown. Saved scan lists and details use local reads only. | `ui.test.cjs`, `test_bq.py`: grouping, ranking, explicit disclosure and navigation |
 
 ### Catalog and remote operation lifecycles
 
 | Machine | Owner and state representation | Transitions and invariant | Regression coverage |
 | --- | --- | --- | --- |
-| 15. Catalog schema | `catalog.connect`, `_version`, `_migrate`, `_VERIFIED` | Missing → initialize; supported old schema → transactional migration; legacy schema → retained backup plus new catalog; newer schema → refusal. Connections close before the catalog lock is released. | `test_catalog.py`, `test_schema_dedup.py`, `test_compact_inventory.py` |
+| 15. Catalog schema | `catalog.connect`, `_version`, `_migrate` | Missing → initialize; supported old schema → transactional migration; legacy schema → retained backup plus new catalog; newer schema → refusal. Each open checks the version under the catalog lock, even after a previous successful connection. Connections close before unlocking. | `test_catalog.py`, `test_schema_dedup.py`, `test_compact_inventory.py` |
 | 16. Dataset snapshot publication | `catalog.save_snapshot`, latest-snapshot SQL views | Fetch outside catalog lock → write transaction → commit/new current snapshot or rollback/previous snapshot. Snapshot and table identities are allocated during writes; empty snapshots are valid results. | `test_catalog.py`, `test_bq.py`, `test_ui.py`: rollback, concurrent writers and readers |
 | 17. Inventory hydration | `metadata_level`, `bq.load_table_metadata`, `catalog.save_table_metadata` | Inventory → explicit full metadata fetch → atomic replacement or stale-metadata rejection. Snapshot replacement or changed saved metadata invalidates a pending load. Hydration preserves samples and invalidates prior column measurements. Identical metadata reloads may both commit and clear measurements, including costs saved while a load waited. A later inventory import creates a new inventory snapshot. | `test_compact_inventory.py`: explicit hydration, overlapping loads, sample preservation, identical reloads and concurrent refresh |
 | 18. Optional metadata coverage | `bq` model/routine/policy readers and saved status fields | Not requested/not applicable → attempted → harvested, partial, denied, quota or unavailable as supported by that reader. Unknown coverage is never interpreted as a successful empty list. Model inventory can survive detail denial. | `test_optional_metadata.py`, `test_bq.py`, `ui.test.cjs` |
-| 19. Sample collection and attachment | `preview_status`, `table_sample`, `save_sample`, `refresh_sample` | Not requested → pending during opted-in import → harvested or failure; unsupported types stay not applicable. Attach only to the unchanged snapshot; explicit refresh rejects stale results. Row and byte caps bound saved content. | `test_optional_metadata.py`, `test_bq.py`: opt-in, early metadata publication, denial, cap and old-sample rejection |
-| 20. Column measurements | `bq.column_costs`, `catalog.metadata_revision`, measurement transaction | Unmeasured → dry runs outside catalog lock → atomic measurements or failure/stale rejection. Snapshot, schema identity and saved table metadata must still match, including hydration within the same snapshot. Samples and measurements have separate lifetimes and do not invalidate this metadata revision. Unknown estimates remain absent measurements. | `test_bq.py`: partial failure, new snapshot, same-snapshot schema/partition replacement, partition filters |
+| 19. Sample collection and attachment | `preview_status`, `table_sample`, `save_sample`, `refresh_sample` | Not requested → pending during opted-in import → harvested or failure; unsupported types stay not applicable. Attach only to the unchanged snapshot; explicit refresh rejects stale results. Row and byte caps bound saved content. A per-snapshot file lock distinguishes active downloads from abandoned pending rows. A later explicit sample wins over the background worker. | `test_optional_metadata.py`, `test_bq.py`: opt-in, early metadata publication, denial, cap and old-sample rejection |
+| 20. Column measurements | `bq.column_costs`, `catalog.metadata_revision`, measurement transaction | Unmeasured → dry runs outside catalog lock → atomic measurements or failure/stale rejection. Snapshot, schema identity and saved table metadata must still match, including hydration within the same snapshot. Samples and measurements have separate lifetimes and do not invalidate this metadata revision. Unknown estimates and upper bounds remain absent measurements. A difference requires a precise, consistent baseline. | `test_bq.py`: partial failure, new snapshot, same-snapshot schema/partition replacement, partition filters |
 | 21. Recommendation cache | `recommendations.refresh`, per-scope lock, checked/fetched times, status, items | Absent/expired → fetching → fresh success or failed attempt with last good data retained. All attempts are cached for 24 hours. Reads derive staleness without refreshing or applying recommendations. | `test_optional_metadata.py`: pagination, scope deduplication, local reads and failed refresh retention |
-| 22. Workload scan and saved report | `bq.query_opportunities`, `catalog.save_workload_report` | Free preview → return by default, blocked on unsafe evidence/cap, or one explicitly opted-in capped execution → complete/failed → saved or returned unsaved with warning. Submission is never automatically retried and the cap is never widened. | `test_workload.py`, `test_cli.py`, `test_mcp.py` |
+| 22. Workload scan and saved report | `bq.query_opportunities`, `bq._execute_scan`, `catalog.save_workload_report` | Free preview → return by default, blocked on unsafe evidence/cap, or one explicitly opted-in capped execution → complete/failed → saved or returned unsaved with warning. Submission is never automatically retried and the cap is never widened. | `test_workload.py`, `test_cli.py`, `test_mcp.py` |
 
 ### Supporting protocols
 
@@ -149,12 +158,22 @@ and `stale` is derived from observed data. These values are not commands or inde
 machines. Preserve `null` as unknown and retain receipts when changing any producer
 or renderer. Tests in `test_bq.py` and `test_workload.py` cover these distinctions.
 
+### Export consistency
+
+`export_keys` pins ordered table snapshot IDs, dataset snapshot IDs, names and
+harvest times. `export_tables` compares a bounded page against those identities
+before releasing the catalog lock. Decoding, JSON formatting and stdout writes
+happen after the lock is released. A missing identity fails the export. Schema
+hydration and sparse measurements can still change within a snapshot.
+
 ## Changes and compatibility
 
-The changes in this audit concentrate on refresh lifecycle ownership, browser
-submission/polling coordination, late catalog responses, and delayed metadata and
-column-cost publication. Existing JSON status names, endpoint and tool
-arguments, CLI modes, database schema, opt-in row reads, and billing controls remain.
+MCP metadata tools expose sample availability and counts. Row values require
+`saved_preview_rows` or the separate live preview. Boolean opt-ins are strict.
+The CLI and HTTP cost report return nullable totals on incomplete histories.
+These changes require no new database schema. The Chromium checks in
+`tests/test_browser.py` exercise the real DOM and session history.
+
 Resume now gives each attempt a new `started_at` while preserving the import ID.
 The optional `submission_error` field distinguishes a rejected request from the
 saved import being observed. MCP tool descriptions state these recovery semantics.

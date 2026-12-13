@@ -19,7 +19,11 @@ function harness() {
   const context = {
     console, setTimeout, clearTimeout,
     document: {querySelector: element, querySelectorAll: () => [], addEventListener() {}, activeElement: {tagName: 'BODY'}},
-    history: {replaceState(_a, _b, hash) {context.hash = hash;}}, location: {hash: ''},
+    window: {addEventListener() {}},
+    history: {
+      replaceState(state, _b, hash) {this.state = state; context.hash = context.location.hash = hash;},
+      pushState(state, _b, hash) {this.replaceState(state, _b, hash);},
+    }, location: {hash: ''},
     fetch(url, options) { return new Promise(resolve => pending.push({url, options, resolve})); },
   };
   vm.createContext(context);
@@ -435,4 +439,131 @@ test('submission rejection is shown separately from the saved import state', () 
   assert.match(html, /Refresh complete/);
   assert.match(html, /Last refresh request: Resume rejected &lt;script&gt;/);
   assert.doesNotMatch(html, /<script>/);
+});
+
+test('older recommendations cannot replace a newer answer for the same project', async () => {
+  for (const ok of [true, false]) {
+    const h = harness();
+    await new Promise(resolve => setImmediate(resolve));
+    h.run('overview("p"); renderOverview()');
+    const [old, latest] = h.pending.filter(r => r.url === '/api/recommendations?project=p');
+    const answer = description => ({scopes:[{kind:'recommendations',location:'us',items:[{description}]}]});
+    latest.resolve({ok:true, json:async () => answer('latest advice')});
+    await new Promise(resolve => setImmediate(resolve));
+    old.resolve({ok, json:async () => ok ? answer('superseded') : {error:'late failure'}});
+    await new Promise(resolve => setImmediate(resolve));
+    const recommendations = h.element('#project-recommendations');
+    assert.match(recommendations.innerHTML, /latest advice/);
+    assert.doesNotMatch(recommendations.innerHTML + recommendations.textContent, /superseded|late failure/);
+  }
+});
+
+test('coverage distinguishes a known total, a partial size and an actual zero', () => {
+  const h = harness();
+  const record = h.run('detailsSection({storage:{total_logical:30000000,active_logical:15000000,active_physical:100}})');
+  assert.match(record, /logical 30.0 MB/);
+  assert.match(record, /physical total unknown/);
+  assert.match(h.run('detailsSection({storage:{active_logical:10,long_term_logical:0}})'), /logical 10 B/);
+  assert.match(h.run('sizeSummary({known_bytes:5,unknown_size_tables:2})'), /5 B known · 2 missing sizes/);
+  assert.match(h.run('sizeSummary({bytes:0,unknown_size_tables:0})'), /0 B/);
+  assert.doesNotMatch(h.run('coverageLabel("routines",0,"not_requested")'), /0 routines/);
+  assert.match(h.run('coverageLabel("models",0,"denied")'), /access denied/);
+  assert.match(h.run('coverageLabel("routines",0,"harvested")'), /0 routines/);
+});
+
+test('empty search retains inventory coverage for the selected scope', async () => {
+  const h = harness();
+  h.element('#q').value = 'column';
+  const search = h.run('search()');
+  h.resolve('/api/search?q=column&offset=0', {items:[],next_offset:null,inventory_tables:125});
+  await search;
+  assert.match(h.element('#count').textContent, /125 tables searched by name only/);
+  assert.match(h.element('#list').innerHTML, /No tables match/);
+});
+
+test('resume shows saved scope, warns about samples and submits only saved settings', async () => {
+  const h = harness();
+  await new Promise(resolve => setImmediate(resolve));
+  h.run('refreshPage()');
+  assert.equal(h.element('#resume-import').hidden, true);
+  h.context.resume = {id:'saved',status:'partial',requested_projects:['<script>'],requested_datasets:['p.d'],
+    include_preview_rows:true,filters:{include_datasets:['*orders*'],exclude_datasets:['temp*'],include_hidden:true}};
+  h.run('refreshState = resume; updateRefreshProgress()');
+  const button = h.element('#resume-import'), summary = h.element('#refresh-progress').innerHTML;
+  assert.equal(button.hidden, false);
+  assert.match(button.textContent, /row samples/);
+  assert.match(summary, /&lt;script&gt;, p.d/);
+  assert.match(summary, /10 rows per native table/);
+  h.element('#refresh-projects').value = 'edited';
+  const started = button.onclick();
+  const request = h.resolve('/api/refresh', {status:'complete',datasets:[],projects:[]});
+  const body = JSON.parse(request.options.body);
+  assert.equal(body.include_preview_rows, true);
+  assert.deepEqual(body.datasets, ['p.d']);
+  assert.deepEqual(body.projects, ['<script>']);
+  assert.deepEqual(body.exclude_datasets, ['temp*']);
+  assert.equal(body.include_hidden, true);
+  await started;
+  assert.equal(button.hidden, true);
+  h.resolve('/api/refresh', {status:'idle'});
+});
+
+test('an incomplete cost report cannot claim zero even with an empty response', () => {
+  const h = harness();
+  const report = {job_count:0,billed_bytes:0,usd_on_demand:0,complete:true};
+  h.context.report = report;
+  assert.match(h.run('costSummary(report)'), /0 B billed · \$0/);
+  for (const partial of [{unreachable:['europe-west5']}, {truncated:true}, {missing_billed_jobs:5}, {complete:false}]) {
+    h.context.report = {...report, ...partial};
+    const html = h.run('costSummary(report)');
+    assert.match(html, /Window total unknown/);
+    assert.doesNotMatch(html, /receipt|\$0|0 B billed/);
+    if (partial.unreachable) assert.match(html, /europe-west5/);
+  }
+  h.context.report = {job_count:3,known_billed_bytes:120,known_billed_jobs:2,complete:false,missing_billed_jobs:1};
+  assert.match(h.run('costSummary(report)'), /Known subtotal · 120 B/);
+  assert.equal(h.run('rankedMetric({unknown_billed:1,executions:1,known_billed_bytes:0},"bytes")'), 'Unknown');
+});
+
+test('a failed saved scan shows its receipt and errors, and late responses stay on their own page', async () => {
+  const h = harness();
+  const report = {status:'failed', error:'<script>failed</script>', receipt:{requested_job_id:'pending-id', submission:'unknown'}};
+  const request = h.run('savedReport("early")');
+  const latest = h.run('savedReport("latest")');
+  h.resolve('/api/query-report?report_id=latest', report); await latest;
+  h.resolve('/api/query-report?report_id=early', {error:'late'}, false); await request;
+  const html = h.element('#detail').innerHTML;
+  assert.match(html, /pending-id/);
+  assert.match(html, /&lt;script&gt;failed/);
+  assert.doesNotMatch(html, /<script>|late/);
+  assert.equal(h.pending.filter(p => p.options.method === 'POST').length, 0);
+});
+
+test('required partitions get editable examples matched to their types', () => {
+  const h = harness();
+  const base = {...table('p.d.t'), require_partition_filter:true};
+  for (const type of ['DATE','TIMESTAMP','DATETIME']) {
+    h.context.t = {...base, partitioning:'DAY:when', columns:[{path:'when',type}]};
+    const example = h.run('exampleQuery(t)');
+    assert.ok(example.sql.includes('WHERE `when`') && example.sql.includes(type + '_SUB('));
+  }
+  h.context.t = {...base, partitioning:'DAY:_PARTITIONTIME'};
+  assert.match(h.run('exampleQuery(t).sql'), /WHERE _PARTITIONTIME >= TIMESTAMP_SUB/);
+  h.context.t = {...base, partition:{kind:'RANGE',field:'group',range:{
+    start:'9007199254740993', end:'9007199254740999', interval:'2'}}};
+  assert.match(h.run('exampleQuery(t).sql'), /WHERE `group` >= 9007199254740993 AND `group` < 9007199254740995/);
+  h.context.t.partition.range.interval = '0';
+  assert.match(h.run('exampleQuery(t).sql'), /IS NOT NULL/);
+  h.context.t = {...table('p.d.x`y')};
+  assert.equal(h.run('exampleQuery(t).sql'), 'SELECT *\nFROM `p.d.x\\`y`\nLIMIT 10');
+});
+
+test('saved definitions and materialized view status are escaped', () => {
+  const h = harness();
+  h.context.view = {view_sql:'SELECT "</pre><img>"',materialized_view:{status:{message:'<script>'}}};
+  const html = h.run('viewSection(view)');
+  assert.match(html, /Copy SQL/);
+  assert.match(html, /&lt;img&gt;/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /<img>|<script>/);
 });

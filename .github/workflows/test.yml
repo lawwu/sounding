@@ -13,7 +13,8 @@ jobs:
       matrix:
         python: ['3.14', '3.15']  # the minimum and the newest release
     env:
-      PYTHON: ${{ matrix.python }}
+      # Apply the matrix selection to uv run as well as sync, overriding .python-version.
+      UV_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -22,8 +23,22 @@ jobs:
         with:
           node-version: '24'
       - uses: astral-sh/setup-uv@v10.4.2
-      - run: uv sync --locked --python "$PYTHON"
+      - run: uv sync --locked
       - run: uv run --locked pytest
+  browser:
+    # The locked Chromium build does not support Ubuntu 26.04 yet.
+    runs-on: ubuntu-24.04
+    env:
+      UV_PYTHON: '3.14'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Run browser regressions in Chromium
+        run: |
+          uv run --locked --group browser python -m playwright install --with-deps --only-shell chromium
+          uv run --locked --group browser pytest -q tests/test_browser.py
   ty:
     runs-on: ubuntu-latest
     steps:

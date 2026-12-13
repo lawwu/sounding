@@ -15,6 +15,7 @@
   sounding cost-report [--hours 24]    # jobs this identity ran in the job project, with billed bytes
   sounding table-queries project.dataset.table [--days 30]  # free job history
   sounding query-opportunities --location US  # preview a capped workload scan
+  sounding query-reports               # list saved scans and their report IDs
   sounding query-report [report_id]    # reopen a saved workload report, locally
   sounding inspect-job <job_id> --location US  # free execution details
   sounding mcp                         # stdio MCP server for agents
@@ -109,6 +110,11 @@ def _main() -> None:
     opportunities.add_argument("--max-bytes-billed", type=int, default=workload.DEFAULT_MAX_BYTES,
                                help="metadata scan byte cap: default 100 MiB, maximum 1 GiB")
     opportunities.add_argument("--allow-billed", action="store_true", help="execute the capped metadata scan and save the report")
+    reports = sub.add_parser("query-reports", help="list saved workload scans, newest first, without calling BigQuery")
+    reports.add_argument("--project", default="")
+    reports.add_argument("--location", default="")
+    reports.add_argument("--scope", choices=["user", "project"], default="")
+    reports.add_argument("--offset", type=int, default=0)
     sub.add_parser("query-report", help="read a saved query opportunity report without calling BigQuery").add_argument("report_id", nargs="?")
     inspect = sub.add_parser("inspect-job", help="inspect query execution details using free jobs.get")
     inspect.add_argument("job_id")
@@ -141,9 +147,23 @@ def _main() -> None:
     if getattr(a, "include_preview_rows", False):
         print("Warning: including preview rows can add a material delay (one extra data-read request per native table). "
               "Up to 10 rows / 256 KB per table will be stored locally. Metadata is saved before row downloads finish.", file=sys.stderr)
-    if a.cmd == "harvest" and not a.project and not (a.inventory_only or a.include_dataset or a.exclude_dataset or a.include_hidden or a.resume or a.project_concurrency != 1):
+    tracked_hidden = a.cmd == "harvest" and a.include_hidden and all("." in ds for ds in a.datasets)
+    if a.cmd == "harvest" and not a.project and not (a.inventory_only or a.include_dataset or a.exclude_dataset or tracked_hidden or a.resume or a.project_concurrency != 1):
+        from .refresh import dataset_allowed
+        datasets = []
+        for dataset in a.datasets:
+            if dataset_allowed(dataset, include_hidden=a.include_hidden):
+                datasets.append(dataset)
+            else:
+                print(f"Skipping hidden dataset {dataset}. Use --include-hidden to include it.", file=sys.stderr)
+        if not datasets:
+            return
         kwargs = {"include_preview_rows": True} if a.include_preview_rows else {}
-        print(_receipt_line(bq.harvest(a.datasets, for_terminal("harvesting"), **kwargs)), file=sys.stderr)
+        receipt = bq.harvest(datasets, for_terminal("harvesting"), **kwargs)
+        for dataset, coverage in receipt.get("coverage", {}).items():
+            for warning in coverage.get("warnings", []):
+                print(f"{dataset}: {warning}", file=sys.stderr)
+        print(_receipt_line(receipt), file=sys.stderr)
     elif a.cmd in ("refresh", "harvest"):
         from .refresh import Job
         result = Job(a.datasets, a.project, for_terminal("refreshing"), include_preview_rows=a.include_preview_rows,
@@ -162,6 +182,10 @@ def _main() -> None:
         while offset is not None:
             with catalog.connect() as con:
                 page = catalog.search(con, a.q, offset=offset, project=a.project, dataset=a.dataset)
+            if offset == 0 and a.q and page["inventory_tables"]:
+                count = page["inventory_tables"]
+                print(f"{count} table{'' if count == 1 else 's'} searched by name only. Load schemas to search columns.",
+                      file=sys.stderr)
             for r in page["items"]:
                 size = "unknown" if r["bytes"] is None else f"{r['bytes'] / 1e9:.2f} GB"
                 rows = "unknown" if r["rows"] is None else f"{r['rows']:,}"
@@ -173,13 +197,15 @@ def _main() -> None:
         print(json.dumps(result, indent=2))
     elif a.cmd == "export":
         with catalog.connect() as con:
-            names = catalog.export_names(con, a.q, project=a.project, dataset=a.dataset)
-        for start in range(0, len(names), catalog.EXPORT_PAGE):
+            keys = catalog.export_keys(con, a.q, project=a.project, dataset=a.dataset)
+        emitted = 0
+        for start in range(0, len(keys), catalog.EXPORT_PAGE):
             with catalog.connect() as con:
-                tables = catalog.export_tables(con, names[start:start + catalog.EXPORT_PAGE])
+                tables = catalog.export_tables(con, keys[start:start + catalog.EXPORT_PAGE])
             for table in tables:
                 print(json.dumps(table, separators=(",", ":")))
-        print(f"{len(names)} table{'' if len(names) == 1 else 's'}", file=sys.stderr)
+                emitted += 1
+        print(f"{emitted} table{'' if emitted == 1 else 's'}", file=sys.stderr)
     elif a.cmd == "dataset":
         with catalog.connect() as con:
             print(json.dumps(catalog.describe_dataset(con, a.dataset), indent=2))
@@ -192,6 +218,13 @@ def _main() -> None:
         while offset is not None:
             with catalog.connect() as con:
                 page = catalog.search_routines(con, a.q, offset=offset)
+            if offset == 0:
+                if not page["coverage"]:
+                    print("No saved datasets to search for routines.", file=sys.stderr)
+                for status, count in page["coverage"].items():
+                    if status != "harvested":
+                        print(f"Routine coverage {status.replace('_', ' ')} for {count} dataset{'' if count == 1 else 's'}.",
+                              file=sys.stderr)
             for r in page["items"]:
                 returns = f" -> {r['returns']}" if r["returns"] else ""
                 print(f"{r['type'] or '':<22} {r['routine']}{r['signature']}{returns}")
@@ -221,6 +254,10 @@ def _main() -> None:
         print(json.dumps(result, indent=2))
         if result["status"] in ("blocked", "failed"):
             raise SystemExit(2)
+    elif a.cmd == "query-reports":
+        with catalog.connect() as con:
+            page = catalog.workload_reports(con, offset=a.offset, project=a.project, location=a.location, scope=a.scope)
+        print(json.dumps(page, indent=2))
     elif a.cmd == "query-report":
         with catalog.connect() as con:
             print(json.dumps(catalog.workload_report(con, a.report_id), indent=2))

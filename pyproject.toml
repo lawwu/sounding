@@ -19,6 +19,9 @@ dependencies = [
 sounding = "sounding.cli:main"
 
 [dependency-groups]
+browser = [
+    "playwright==1.59.0",
+]
 dev = [
     "pytest>=8",
     "ty>=1.0.0",

@@ -38,9 +38,14 @@
   .menu-item { text-align: left; border: 0; padding: 9px 12px; font-size: 13px; background: transparent; }
   .menu-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   main.workspace { grid-template-columns: 240px minmax(0, 1fr); }
-  #detail { min-width: 0; }
+  #detail { min-width: 0; overflow-wrap: anywhere; }
+  #mobile-controls { display: none; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin: 18px 0; }
-  .toolbar label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+  .toolbar label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; min-width: 0; max-width: 100%; }
+  .toolbar input, .toolbar select, button, .chip { min-width: 0; max-width: 100%; }
+  summary { cursor: pointer; }
+  .view-definition { margin-top: 16px; }
+  .view-definition summary { color: var(--accent); font-weight: 600; }
   .toolbar input, .toolbar select, .target-input { padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; }
   .toolbar input[type=number] { width: 80px; }
   .project-entry { display: grid; gap: 8px; padding-bottom: 16px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
@@ -84,7 +89,9 @@
   #browser-note { padding: 12px 6px; line-height: 1.6; }
   #results { overflow-y: auto; border-right: 1px solid var(--line); }
   #count { padding: 8px 16px; color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--line); }
-  .r { padding: 10px 16px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .r { display: block; color: inherit; text-decoration: none; padding: 10px 16px; border-bottom: 1px solid var(--line); cursor: pointer; overflow-wrap: anywhere; }
+  .r:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
+  .r .snippet { color: var(--muted); font-size: 12px; margin-top: 4px; }
   .r:hover { background: var(--accent-soft); }
   .r.sel { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
   .r .name { font-family: var(--mono); font-size: 13px; word-break: break-all; }
@@ -98,7 +105,7 @@
   th { z-index: 1; }
   h2 { font-family: var(--mono); font-size: 16px; margin: 20px 0 8px; word-break: break-all; }
   h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 24px 0 8px;
-       display: flex; align-items: center; gap: 10px; }
+       display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .chips { display: flex; gap: 6px; flex-wrap: wrap; }
   .chip { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 12px; background: var(--panel); }
   .chip.free { color: var(--free); background: var(--free-soft); border-color: transparent; }
@@ -127,6 +134,11 @@
   button:hover { border-color: var(--accent); }
   button:disabled { opacity: .5; cursor: progress; }
   .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+  .schema-scroll { max-width: 100%; max-height: 70vh; overflow: auto; }
+  .schema-scroll td.type, .schema-scroll th { white-space: nowrap; }
+  .schema-scroll .field-description { min-width: 140px; }
+  #schema-body .match { box-shadow: inset 3px 0 var(--warn); background: var(--accent-soft); }
+  #schema-body .match:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
   .scroll table td { white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
   textarea { width: 100%; min-height: 90px; font-family: var(--mono); font-size: 12px; padding: 8px; border-radius: 8px;
              border: 1px solid var(--line); background: var(--panel); color: var(--ink); resize: vertical; }
@@ -136,6 +148,10 @@
   .receipt.unconfirmed { color: var(--warn); }
   .receipt code { font-family: var(--mono); font-size: 11px; }
   .report-total { font-size: 18px; font-weight: 600; margin: 12px 0 4px; }
+  .saved-report { display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%; text-align: left;
+                  gap: 4px 12px; margin-bottom: 8px; padding: 12px; font-size: 14px; }
+  .saved-report .hint { grid-column: 1 / -1; }
+  #detail > button:first-child { margin-top: 20px; }
   .err { color: var(--bad); font-size: 12px; white-space: pre-wrap; }
   .hint { color: var(--muted); font-size: 12px; font-weight: 400; text-transform: none; letter-spacing: 0; }
   @media (min-width: 761px) and (max-width: 1100px) {
@@ -143,20 +159,48 @@
     #detail { padding-left: 16px; padding-right: 16px; }
   }
   @media (max-width: 760px) {
-    body { height: auto; min-height: 100%; }
-    main { display: block; }
-    #browser { max-height: 300px; border-right: 0; border-bottom: 1px solid var(--line); }
-    #app-menu { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    #results { max-height: 300px; }
-    #results { border-right: 0; border-bottom: 1px solid var(--line); }
-    #detail { padding: 0 16px 16px; }
+    body { height: 100dvh; }
+    header { gap: 8px; padding: 10px 14px; }
+    header h1 span { display: none; }
+    #stats { font-size: 11px; flex: 1; text-align: right; }
+    #q { order: 1; flex-basis: 100%; min-width: 0; max-width: none; font-size: 16px; }
+    main { display: flex; flex-direction: column; }
+    #browser { flex: none; padding: 6px 10px; border-right: 0; border-bottom: 1px solid var(--line); }
+    #app-menu { grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 0; margin: 0; border: 0; }
+    .menu-item { text-align: center; font-size: 12px; padding: 6px 3px; }
+    #refresh-banner { display: grid; grid-template-columns: auto minmax(28px, 1fr) auto; align-items: center;
+                      gap: 8px; padding: 4px 0 0; margin-top: 6px; }
+    #refresh-banner progress { min-width: 0; margin: 0; }
+    #refresh-banner .hint, #refresh-banner .err { display: none; }
+    #refresh-banner button { min-height: 32px; }
+    main:not(.workspace) #mobile-controls { display: flex; gap: 8px; margin-top: 8px; }
+    #mobile-controls button { flex: 1; min-height: 38px; color: var(--accent); }
+    main:not(.show-projects) #catalog-browser, main:not(.workspace):not(.show-detail) #detail,
+    main.show-detail #results, main.show-projects #results { display: none; }
+    main:not(.workspace).show-projects #browser { flex: 1; }
+    #catalog-browser { padding: 16px 6px; }
+    #results, #detail { flex: 1; min-height: 0; border-right: 0; }
+    #detail { padding: 0 16px 24px; }
+    #detail button { min-height: 36px; }
+    .details { grid-template-columns: minmax(0, 1fr); }
+    .details dd { margin-bottom: 8px; }
+    .schema-scroll { max-height: none; }
+    textarea, .toolbar input, .toolbar select { font-size: 16px; }
+    textarea { min-height: 160px; }
+  }
+  @media (max-width: 760px) and (max-height: 480px) {
+    header { padding: 4px 10px; }
+    #stats { display: none; }
+    #q { flex: 1; }
+    #browser { max-height: 40dvh; }
+    main.show-projects #browser { max-height: none; }
   }
 </style>
 </head>
 <body>
 <header>
   <h1>Sounding<span>BigQuery catalog</span></h1>
-  <input id="q" type="search" placeholder="Search tables, columns, descriptions…  (/ to focus)" autofocus autocomplete="off">
+  <input id="q" type="search" aria-label="Search tables, columns and descriptions" aria-keyshortcuts="/" title="Search tables, columns and descriptions. Press / to focus." placeholder="Search tables and columns…" autofocus autocomplete="off">
   <div id="stats"></div>
 </header>
 <main>
@@ -167,6 +211,11 @@
       <button class="menu-item" data-page="refresh">Refresh metadata</button>
       <button class="menu-item" data-page="docs">Docs &amp; API</button>
     </div>
+    <div id="mobile-controls">
+      <button id="mobile-projects" aria-controls="catalog-browser" aria-expanded="false">Projects &amp; datasets</button>
+      <button id="mobile-toggle" aria-controls="results detail">Show details</button>
+    </div>
+    <div id="refresh-banner" hidden aria-live="polite"></div>
     <div id="catalog-browser">
     <form id="open-project-form" class="project-entry">
       <label for="project-id">Open a Google Cloud project</label>
@@ -180,7 +229,6 @@
     <div id="tree" aria-live="polite"></div>
     <p id="browser-note" class="hint">Saved metadata, ready to explore.<br>No sign-in needed to browse.</p>
     </div>
-    <div id="refresh-banner" hidden aria-live="polite"></div>
   </nav>
   <section id="results" aria-label="Tables"><div id="scope">All projects</div><div id="count" aria-live="polite"></div><div id="list"></div><button id="more" hidden>Load more</button></section>
   <section id="detail" aria-label="Catalog details"><div class="empty">Loading your catalog…</div></section>

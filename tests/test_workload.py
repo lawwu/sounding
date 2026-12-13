@@ -232,3 +232,90 @@ def test_job_inspection_uses_only_free_get_and_sql_is_opt_in(monkeypatch):
     assert bq.inspect_query_job("costly", "US", include_sql=True)["sql"] == "SELECT 'private'"
     c.get_job.assert_called_with("costly", project="p", location="US")
     c.query.assert_not_called()
+
+
+@pytest.mark.parametrize("error, expected", [(BadRequest("private"), "rejected"), (TimeoutError(), "unknown")])
+def test_submission_failure_preserves_request_identity_without_resubmitting(monkeypatch, error, expected):
+    c, preview, _ = monitor_client(monkeypatch)
+    c.query.side_effect = [preview, error]
+    report = bq.query_opportunities("EU", allow_billed=True)
+    assert report["status"] == "failed" and report["preview_receipt"]["free"]
+    receipt = report["receipt"]
+    assert receipt["submission"] == expected and receipt["job_id"] is None
+    assert receipt["requested_job_id"] == c.query.call_args.kwargs["job_id"]
+    assert receipt["job_project"] == "billing-project" and receipt["location"] == "EU"
+    assert receipt["billed_bytes"] is None and "private" not in str(report)
+    assert c.query.call_count == 2 and c.query.call_args.kwargs["retry"] is None
+    c.close.assert_called_once()
+    with catalog.connect() as con:
+        assert catalog.workload_report(con) == report
+
+
+def test_conversion_failure_keeps_paid_receipt(monkeypatch):
+    c, _, _ = monitor_client(monkeypatch, rows=[{"total_candidates": 1}])
+    report = bq.query_opportunities("EU", allow_billed=True)
+    assert report["status"] == "failed" and report["total_candidates"] is None
+    assert report["receipt"]["job_id"] == "scan"
+    assert report["receipt"]["billed_bytes"] == 10 * 1024**2
+    assert report["opportunities"] == [] and c.query.call_count == 2
+    with catalog.connect() as con:
+        assert catalog.workload_report(con) == report
+
+
+def test_client_cleanup_failure_cannot_discard_paid_receipt(monkeypatch):
+    c, _, _ = monitor_client(monkeypatch)
+    c.close.side_effect = OSError("private transport details")
+    report = bq.query_opportunities("EU", allow_billed=True)
+    assert report["status"] == "complete" and report["receipt"]["job_id"] == "scan"
+    assert "private" not in str(report) and any("close cleanly" in line for line in report["warnings"])
+    c.close.assert_called_once()
+    assert c.query.call_count == 2
+    with catalog.connect() as con:
+        assert catalog.workload_report(con) == report
+
+
+def test_malformed_statistic_does_not_discard_other_evidence(monkeypatch):
+    c, _, paid = monitor_client(monkeypatch)
+    paid._properties["statistics"]["query"]["totalBytesBilled"] = "private"
+    report = bq.query_opportunities("EU", allow_billed=True)
+    receipt = report["receipt"]
+    assert receipt["job_id"] == "scan" and receipt["billed_bytes"] is None and receipt["slot_ms"] == 2000
+    assert "private" not in str(report) and any("unreadable" in line for line in report["warnings"])
+    assert c.query.call_count == 2
+
+
+def test_malformed_preview_never_requests_execution(monkeypatch):
+    c, preview, _ = monitor_client(monkeypatch)
+    preview._properties["statistics"]["query"]["totalBytesBilled"] = "private"
+    result = bq.query_opportunities("EU", allow_billed=True)
+    assert result["status"] == "failed" and result["receipt"] is None
+    assert "private" not in str(result) and c.query.call_count == 1
+    c.close.assert_called_once()
+
+
+def test_failed_preview_never_submits_or_loses_cli_json(monkeypatch):
+    c, _, _ = monitor_client(monkeypatch)
+    c.query.side_effect = BadRequest("private")
+    result = bq.query_opportunities("EU", allow_billed=True)
+    assert result["status"] == "failed" and result["receipt"] is None
+    assert "private" not in str(result) and c.query.call_count == 1
+    c.close.assert_called_once()
+
+
+def test_saved_report_index_is_paginated_filtered_and_lightweight():
+    details = {"project": "analytics", "job_project": "billed", "location": "EU",
+               "scope": "user", "status": "complete", "sql": "private", "receipt": {"job_id": "scan"}}
+    first = catalog.save_workload_report(details)
+    catalog.save_workload_report(details | {"project": "other"})
+    last = catalog.save_workload_report(details | {"status": "failed"})
+    with catalog.connect() as con:
+        page = catalog.workload_reports(con, project="analytics", location="eu", scope="user", limit=1)
+        assert page["next_offset"] == 1
+        assert page["items"][0]["status"] == "failed" and page["items"][0]["report_id"] == last["report_id"]
+        assert "private" not in str(page) and "receipt" not in str(page)
+        rest = catalog.workload_reports(con, project="analytics", offset=page["next_offset"])
+        assert rest["next_offset"] is None and rest["items"][0]["report_id"] == first["report_id"]
+        assert rest["items"][0]["saved_at"] == first["saved_at"]
+        assert not catalog.workload_reports(con, scope="project")["items"]
+        with pytest.raises(SoundingError):
+            catalog.workload_reports(con, offset=-1)

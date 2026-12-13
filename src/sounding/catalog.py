@@ -12,9 +12,10 @@ import hashlib
 import os
 import sys
 import uuid
-from collections.abc import Sequence
-from contextlib import contextmanager
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+from typing import NamedTuple
 
 import duckdb
 import pyarrow as pa
@@ -175,11 +176,6 @@ MODEL_SCHEMA = pa.schema([
 ])
 
 
-# Paths already checked (or created) at SCHEMA_VERSION in this process, so each request
-# doesn't pay for a second DuckDB open just to re-read the version.
-_VERIFIED: set[Path] = set()
-
-
 def _version(con) -> int | None:
     """The catalog's schema version; None for a pre-versioning (schema 1) catalog."""
     exists = con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'catalog_meta'").fetchone()[0]
@@ -304,9 +300,16 @@ def connect(path: Path | str | None = None, *, write: bool = False):
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with FileLock(str(path) + ".lock", timeout=LOCK_TIMEOUT):
-            if path.exists() and path not in _VERIFIED:
+            # Another process can upgrade or replace this file between requests.
+            # Probe read-only even for writes so a newer catalog is never opened
+            # for modification. Reuse the probe for ordinary reads.
+            if path.exists():
                 with _open(path, write=False) as probe:
                     version = _version(probe)
+                    if version == SCHEMA_VERSION and not write:
+                        probe.execute("SET TimeZone = 'UTC'")
+                        yield probe
+                        return
                 if version is not None and version > SCHEMA_VERSION:
                     raise CatalogVersionError(
                         f"This catalog uses schema {version}, newer than this Sounding supports "
@@ -323,20 +326,16 @@ def connect(path: Path | str | None = None, *, write: bool = False):
                         initial.execute(MIGRATIONS[step])
                         if step == 6:
                             column_storage.migrate(initial)
-            _VERIFIED.add(path)
-            con = _open(path, write)
-            try:
+            with _open(path, write) as con:
                 con.execute("SET TimeZone = 'UTC'")
                 yield con
-            finally:
-                con.close()
     except Timeout as error:
         raise CatalogBusy("Catalog is busy. Retry after the current local operation finishes.") from error
 
 
 def save_snapshot(dataset: str, table_rows: list[dict], col_rows: list[dict],
                   dataset_row: dict | None = None, routine_rows: Sequence[dict] = (),
-                  model_rows: Sequence[dict] = ()) -> int:
+                  model_rows: Sequence[dict] = (), *, sample_owner: ExitStack | None = None) -> int:
     """Publish one complete dataset atomically. Failed inserts leave the previous snapshot current."""
     batches = [("tables", table_rows, TABLE_SCHEMA),
                ("datasets", [dataset_row] if dataset_row else [], DATASET_SCHEMA),
@@ -371,6 +370,10 @@ def save_snapshot(dataset: str, table_rows: list[dict], col_rows: list[dict],
                 raise ValueError("Column records must belong to a table in this snapshot.")
             for fqn, rows in by_table.items():
                 column_storage.store(con, identities[fqn], rows)
+            # Establish ownership before pending rows become visible. The caller
+            # retains only this snapshot-specific lock during data downloads.
+            if sample_owner is not None:
+                sample_owner.enter_context(_sampling(sid))
             con.execute("COMMIT")
         except BaseException:
             con.execute("ROLLBACK")
@@ -421,11 +424,48 @@ def _encode(row: dict) -> dict:
             for k, v in row.items()}
 
 
-def save_sample(fqn, snapshot_id, sample):
+def _sample_lock(snapshot_id):
+    return Path(f"{CATALOG.expanduser().resolve()}.samples-{snapshot_id}.lock")
+
+
+@contextmanager
+def _sampling(snapshot_id):
+    path = _sample_lock(snapshot_id)
+    lock = FileLock(path, timeout=0)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with suppress(OSError):
+            path.unlink()
+
+
+def _sampling_active(snapshot_id):
+    """A crashed worker may leave a sidecar but the OS releases its lock."""
+    path = _sample_lock(snapshot_id)
+    if not path.exists():
+        return False
+    try:
+        with FileLock(path, timeout=0):
+            return False
+    except Timeout:
+        return True
+
+
+def fail_pending_samples(snapshot_id):
+    """Finish only pending rows. An explicit sample may have won the race."""
+    with connect(write=True) as con:
+        con.execute("""UPDATE tables SET preview_status='unavailable', preview_message=?
+                       WHERE snapshot_id=? AND preview_status='pending'""",
+                    ["The sample could not be saved. Try loading it again.", snapshot_id])
+
+
+def save_sample(fqn, snapshot_id, sample, *, pending_only=False):
     """Attach data to its metadata snapshot; a slower import cannot alter a newer one."""
     with connect(write=True) as con:
-        row = con.execute(LATEST + " SELECT snapshot_id FROM current_tables WHERE fqn=?", [fqn]).fetchone()
-        if not row or row[0] != snapshot_id:
+        row = con.execute(LATEST + " SELECT snapshot_id,preview_status FROM current_tables WHERE fqn=?", [fqn]).fetchone()
+        if not row or row[0] != snapshot_id or (pending_only and row[1] != "pending"):
             return False
         con.execute("UPDATE tables SET preview_rows=?, preview_status=?, preview_message=?, preview_sampled_at=? WHERE snapshot_id=? AND fqn=?",
                     [json.dumps(sample["preview_rows"]) if sample["preview_rows"] is not None else None,
@@ -434,12 +474,43 @@ def save_sample(fqn, snapshot_id, sample):
 
 
 def save_workload_report(report: dict) -> dict:
-    """Store a completed bounded scan, including its billing receipt, in one insert."""
+    """Store a bounded scan attempt, including its billing receipt, in one insert."""
     saved = report | {"report_id": uuid.uuid4().hex, "saved_at": dt.datetime.now(dt.UTC).isoformat()}
     with connect(write=True) as con:
         con.execute("INSERT INTO workload_reports VALUES (?, ?, ?)",
                     [saved["report_id"], saved["saved_at"], json.dumps(saved)])
     return saved
+
+
+def workload_reports(con, limit: int = 20, offset: int = 0, *, project: str = "",
+                     location: str = "", scope: str = "") -> dict:
+    """List saved attempts, newest first. Keep full receipts and jobs out of the index."""
+    integer(limit, "limit", 1, 100)
+    integer(offset, "offset", 0, 1_000_000)
+    text(project, "project", 256, empty=True)
+    text(location, "location", 256, empty=True)
+    text(scope, "scope", 32, empty=True)
+    cur = con.execute("""WITH summaries AS (
+            SELECT report_id, saved_at, report->>'project' AS project, report->>'job_project' AS job_project,
+                   report->>'location' AS location, report->>'scope' AS scope, report->>'status' AS status,
+                   report->>'since' AS since, report->>'until' AS until_time
+            FROM workload_reports
+        )
+        SELECT * FROM summaries
+        WHERE ($project = '' OR project = $project)
+          AND ($location = '' OR lower(location) = lower($location))
+          AND ($scope = '' OR scope = $scope)
+        ORDER BY saved_at DESC, report_id DESC LIMIT $limit OFFSET $offset""",
+        {"project": project, "location": location, "scope": scope, "limit": limit + 1, "offset": offset})
+    fields = [d[0] for d in cur.description]
+    rows = cur.fetchall()
+    items = []
+    for row in rows[:limit]:
+        item = dict(zip(fields, row))
+        item["saved_at"] = _iso(item["saved_at"])
+        item["until"] = item.pop("until_time")
+        items.append(item)
+    return {"items": items, "next_offset": offset + limit if len(rows) > limit else None}
 
 
 def workload_report(con, report_id: str | None = None) -> dict:
@@ -450,7 +521,7 @@ def workload_report(con, report_id: str | None = None) -> dict:
     else:
         row = con.execute("SELECT report FROM workload_reports ORDER BY saved_at DESC, report_id DESC LIMIT 1").fetchone()
     if row is None:
-        raise MissingTable("No saved query opportunity report found. Run query-opportunities with --allow-billed first.")
+        raise MissingTable("No saved query opportunity report found. Check the report ID and catalog.")
     return json.loads(row[0])
 
 
@@ -497,34 +568,45 @@ def search(con, q: str = "", limit: int = 50, offset: int = 0, *,
     integer(offset, "offset", 0, 1_000_000)
     text(project, "project", empty=True)
     text(dataset, "dataset", empty=True)
-    # contains() treats %, _, and backslashes literally; parameters protect SQL syntax.
-    rows = con.execute(LATEST + """, matched AS (
-        SELECT c.snapshot_id, c.fqn, c.path,
-               row_number() OVER (PARTITION BY c.snapshot_id, c.fqn ORDER BY c.path) AS rn,
-               count(*) OVER (PARTITION BY c.snapshot_id, c.fqn) AS total
-        FROM columns c JOIN current_tables t USING (snapshot_id, fqn)
-        WHERE $q <> '' AND contains(lower(c.path), lower($q))
+    # Search a shared schema once, even for thousands of shards. Filter the
+    # scope first and keep its inventory count even if the page has no matches.
+    rows = con.execute(LATEST + """, scoped AS (
+        SELECT fqn, type, num_rows, num_bytes, modified, description, column_schema_id, metadata_level
+        FROM current_tables
+        WHERE ($project = '' OR regexp_replace(dataset, '[.][^.]+$', '') = $project)
+          AND ($dataset = '' OR dataset = $dataset)
+    ), matched AS (
+        SELECT column_schema_id, path,
+               row_number() OVER (PARTITION BY column_schema_id ORDER BY path) AS rn,
+               count(*) OVER (PARTITION BY column_schema_id) AS total
+        FROM column_definitions
+        WHERE $q <> '' AND column_schema_id IN (SELECT column_schema_id FROM scoped)
+          AND (contains(lower(path), lower($q)) OR contains(lower(description), lower($q)))
     ), matches AS (
-        SELECT snapshot_id, fqn, list(path ORDER BY path) AS paths, max(total) AS total
-        FROM matched WHERE rn <= $match_limit GROUP BY snapshot_id, fqn
+        SELECT column_schema_id, list(path ORDER BY path) AS paths, max(total) AS total
+        FROM matched WHERE rn <= $match_limit GROUP BY column_schema_id
+    ), page AS (
+        SELECT t.fqn, t.type, t.num_rows, t.num_bytes, t.modified,
+               substr(t.description, greatest(1, strpos(lower(t.description), lower($q)) - 100), 1000) AS excerpt,
+               m.paths, coalesce(m.total, 0) AS total, t.metadata_level
+        FROM scoped t LEFT JOIN matches m USING (column_schema_id)
+        WHERE $q = '' OR contains(lower(t.fqn), lower($q))
+            OR contains(lower(t.description), lower($q)) OR m.total > 0
+        ORDER BY t.num_bytes DESC NULLS LAST, t.fqn
+        LIMIT $limit OFFSET $offset
     )
-    SELECT t.fqn, t.type, t.num_rows, t.num_bytes, t.modified,
-           substr(t.description, 1, 1000), m.paths, coalesce(m.total, 0)
-    FROM current_tables t LEFT JOIN matches m USING (snapshot_id, fqn)
-    WHERE ($q = '' OR contains(lower(t.fqn), lower($q))
-        OR contains(lower(t.description), lower($q)) OR m.total > 0)
-      AND ($project = '' OR regexp_replace(t.dataset, '[.][^.]+$', '') = $project)
-      AND ($dataset = '' OR t.dataset = $dataset)
-    ORDER BY t.num_bytes DESC NULLS LAST, t.fqn
-    LIMIT $limit OFFSET $offset
+    SELECT page.*, coverage.inventory_tables
+    FROM (SELECT count(*) AS inventory_tables FROM scoped WHERE metadata_level='inventory') coverage
+    LEFT JOIN page ON true ORDER BY page.num_bytes DESC NULLS LAST, page.fqn
     """, {"q": q, "match_limit": MATCH_LIMIT, "limit": limit + 1, "offset": offset,
           "project": project, "dataset": dataset}).fetchall()
     return {"items": [
         {"table": r[0], "type": r[1], "rows": r[2], "bytes": r[3],
          "full_scan_usd": full_scan_usd(r[1], r[3]), "modified": _iso(r[4]), "description": r[5],
-         "matched_columns": r[6] or [], "matched_column_count": r[7], "source": "catalog (free)"}
-        for r in rows[:limit]],
-        "next_offset": offset + limit if len(rows) > limit else None}
+         "matched_columns": r[6] or [], "matched_column_count": r[7],
+         "metadata_level": r[8] or "full", "source": "catalog (free)"}
+        for r in rows[:limit] if r[0] is not None],
+        "inventory_tables": rows[0][9], "next_offset": offset + limit if len(rows) > limit else None}
 
 
 def browse(con) -> dict:
@@ -538,11 +620,13 @@ def browse(con) -> dict:
         SELECT l.dataset, s.taken_at, d.location, d.description,
                count(t.fqn), sum(t.num_bytes), count(*) FILTER (WHERE t.fqn IS NOT NULL AND t.num_bytes IS NULL),
                (SELECT count(*) FROM routines r WHERE r.snapshot_id = l.snapshot_id),
-               (SELECT count(*) FROM models m WHERE m.snapshot_id = l.snapshot_id)
+               (SELECT count(*) FROM models m WHERE m.snapshot_id = l.snapshot_id),
+               d.routines_status, d.models_status
         FROM latest l JOIN snapshots s USING (dataset, snapshot_id)
         LEFT JOIN datasets d USING (dataset, snapshot_id)
         LEFT JOIN current_tables t USING (dataset, snapshot_id)
-        GROUP BY l.dataset, l.snapshot_id, s.taken_at, d.location, d.description ORDER BY l.dataset
+        GROUP BY l.dataset, l.snapshot_id, s.taken_at, d.location, d.description, d.routines_status, d.models_status
+        ORDER BY l.dataset
     """).fetchall()
     projects: dict[str, dict] = {r[0]: {"project": r[0], "datasets": [], "tables": 0, "routines": 0, "models": 0}
                 for r in con.execute("SELECT project FROM projects ORDER BY project").fetchall()}
@@ -551,21 +635,32 @@ def browse(con) -> dict:
         node = projects.setdefault(project, {"project": project, "datasets": [], "tables": 0, "routines": 0, "models": 0})
         node["datasets"].append({"dataset": r[0], "dataset_id": dataset_id, "harvested_at": _iso(r[1]),
                                  "location": r[2], "description": r[3], "tables": r[4],
-                                 "bytes": r[5] if not r[6] else None, "routines": r[7], "models": r[8]})
+                                 "bytes": r[5] if not r[6] else None, "known_bytes": r[5], "unknown_size_tables": r[6],
+                                 "routines": r[7], "models": r[8], "routines_status": r[9], "models_status": r[10]})
         node["tables"] += r[4]
         node["routines"] += r[7]
         node["models"] += r[8]
+    for node in projects.values():
+        for kind in ("routines", "models"):
+            node[kind + "_complete"] = bool(node["datasets"]) and all(
+                d[kind + "_status"] == "harvested" for d in node["datasets"])
     return {"projects": [projects[key] for key in sorted(projects)]}
 
 
 def stats(con) -> dict:
     r = con.execute(LATEST + """
-        SELECT (SELECT count(*) FROM latest), count(*), coalesce(sum(num_bytes), 0),
+        SELECT (SELECT count(*) FROM latest), count(*), sum(num_bytes),
                (SELECT max(taken_at) FROM snapshots JOIN latest USING (dataset, snapshot_id)),
-               (SELECT count(*) FROM routines JOIN latest USING (dataset, snapshot_id))
+               (SELECT count(*) FROM routines JOIN latest USING (dataset, snapshot_id)),
+               count(*) FILTER (WHERE num_bytes IS NULL),
+               (SELECT count(*) = 0 FROM latest LEFT JOIN datasets USING (dataset, snapshot_id)
+                WHERE routines_status IS DISTINCT FROM 'harvested')
         FROM current_tables
     """).fetchone()
-    return {"datasets": r[0], "tables": r[1], "bytes": r[2], "harvested_at": _iso(r[3]), "routines": r[4]}
+    known = r[2] if r[1] else 0
+    return {"datasets": r[0], "tables": r[1], "bytes": None if r[5] else known, "known_bytes": known,
+            "unknown_size_tables": r[5], "harvested_at": _iso(r[3]), "routines": r[4],
+            "routines_complete": bool(r[0]) and r[6]}
 
 
 def _notes(t: dict, columns: list[dict]) -> list[str]:
@@ -589,68 +684,100 @@ def _notes(t: dict, columns: list[dict]) -> list[str]:
 
 
 def describe(con, fqn: str) -> dict:
-    out = _describe(con, fqn)
-    out["recommendations"] = recommendations(con, out["dataset"].rsplit(".", 1)[0], table=fqn)
-    out["source"] = "catalog (tables.get, free)"
-    return out
-
-
-EXPORT_DROP = {"preview_rows", "preview_status", "preview_message", "preview_sampled_at"}  # sample rows are data, not metadata
-EXPORT_PAGE = 200  # tables read per catalog lock, so a long export does not hold other local operations off
-
-
-def export_names(con, q: str = "", *, project: str = "", dataset: str = "") -> list[str]:
-    """Every table of the latest snapshots whose name contains `q`, in name order: all of them, not a page."""
-    q = text(q, "q", empty=True).strip()
-    text(project, "project", empty=True)
-    text(dataset, "dataset", empty=True)
-    return [r[0] for r in con.execute(LATEST + """
-        SELECT fqn FROM current_tables t
-        WHERE ($q = '' OR contains(lower(t.fqn), lower($q)))
-          AND ($project = '' OR regexp_replace(t.dataset, '[.][^.]+$', '') = $project)
-          AND ($dataset = '' OR t.dataset = $dataset)
-        ORDER BY fqn""", {"q": q, "project": project, "dataset": dataset}).fetchall()]
-
-
-def export_tables(con, names: list[str]) -> list[dict]:
-    """These tables as `describe` reports them, without sample rows and recommendations. One that is no longer in
-    the latest snapshot is left out."""
-    out = []
-    for fqn in names:
-        try:
-            table = _describe(con, fqn)
-        except MissingTable:
-            continue
-        out.append({k: v for k, v in table.items() if k not in EXPORT_DROP} | {"source": "catalog (tables.get, free)"})
-    return out
-
-
-def _describe(con, fqn: str) -> dict:
     text(fqn, "table")
-    cur = con.execute(LATEST + " SELECT * FROM current_tables WHERE fqn = ?", [fqn])
+    cur = con.execute(LATEST + """ SELECT t.*, s.taken_at AS harvested_at
+        FROM current_tables t JOIN snapshots s USING (snapshot_id) WHERE t.fqn = ?""", [fqn])
     row = cur.fetchone()
     if row is None:
         raise MissingTable("Table is not in the latest catalog snapshot; harvest its dataset first.")
-    out = {k: _decode(k, v) for k, v in zip([d[0] for d in cur.description], row)}
-    out.pop("table_snapshot_id", None)
-    out.pop("column_schema_id", None)
+    record = dict(zip([d[0] for d in cur.description], row))
+    if record.get("schema_hash") is not None:
+        stored = con.execute("SELECT schema FROM schemas WHERE schema_hash=?", [record["schema_hash"]]).fetchone()
+        if stored is not None:
+            record["saved_schema"] = stored[0]
+    record["fields"] = con.execute("""SELECT path, type, mode, description, scan_bytes, policy_tags
+        FROM columns WHERE snapshot_id=? AND fqn=? ORDER BY rowid""", [record["snapshot_id"], fqn]).fetchall()
+    out = _format_table(record)
+    if out.get("preview_status") == "pending" and not _sampling_active(out["snapshot_id"]):
+        out.update(preview_status="unavailable", preview_message="Sample import was interrupted. Try loading it again.")
+    out["recommendations"] = recommendations(con, out["dataset"].rsplit(".", 1)[0], table=fqn)
+    return out
+
+
+EXPORT_PAGE = 200  # tables per catalog lock, with formatting and printing outside it
+
+
+class ExportKey(NamedTuple):
+    table_snapshot_id: int
+    snapshot_id: int
+    fqn: str
+    harvested_at: dt.datetime
+
+
+def export_keys(con, q: str = "", *, project: str = "", dataset: str = "") -> list[ExportKey]:
+    """Pin ordered table identities once. A later refresh can change the latest snapshots."""
+    q = text(q, "q", empty=True).strip()
+    text(project, "project", empty=True)
+    text(dataset, "dataset", empty=True)
+    return [ExportKey(*r) for r in con.execute(LATEST + """
+        SELECT t.table_snapshot_id, t.snapshot_id, t.fqn, s.taken_at
+        FROM current_tables t JOIN snapshots s USING (snapshot_id)
+        WHERE ($q = '' OR contains(lower(t.fqn), lower($q)))
+          AND ($project = '' OR regexp_replace(t.dataset, '[.][^.]+$', '') = $project)
+          AND ($dataset = '' OR t.dataset = $dataset)
+        ORDER BY t.fqn""", {"q": q, "project": project, "dataset": dataset}).fetchall()]
+
+
+def export_tables(con, keys: Sequence[ExportKey]) -> Iterator[dict]:
+    """Fetch one pinned page now and decode it after the caller releases the lock."""
+    if not keys:
+        return iter(())
+    ids = [key.table_snapshot_id for key in keys]
+    cur = con.execute("""
+        SELECT t.* EXCLUDE (preview_rows, preview_status, preview_message, preview_sampled_at),
+               s.taken_at AS harvested_at, sc.schema AS saved_schema
+        FROM tables t JOIN snapshots s USING (snapshot_id)
+        LEFT JOIN schemas sc USING (schema_hash)
+        WHERE t.table_snapshot_id IN (SELECT unnest(?)) ORDER BY t.fqn""", [ids])
+    fields = [d[0] for d in cur.description]
+    records = [dict(zip(fields, row)) for row in cur.fetchall()]
+    actual = [ExportKey(r["table_snapshot_id"], r["snapshot_id"], r["fqn"], r["harvested_at"]) for r in records]
+    if actual != list(keys):
+        raise CatalogVersionError("A selected table snapshot is missing or has changed. Discard the partial export and retry.")
+    columns = {key: [] for key in ids}
+    rows = con.execute("""
+        SELECT t.table_snapshot_id, d.path, d.type, d.mode, d.description, m.scan_bytes, d.policy_tags
+        FROM tables t JOIN column_definitions d USING (column_schema_id)
+        LEFT JOIN column_measurements m ON m.table_snapshot_id=t.table_snapshot_id AND m.path=d.path
+        WHERE t.table_snapshot_id IN (SELECT unnest(?))
+        ORDER BY t.table_snapshot_id, d.ordinal""", [ids]).fetchall()
+    for row in rows:
+        columns[row[0]].append(row[1:])
+    for r in records:
+        r["fields"] = columns[r["table_snapshot_id"]]
+    return (_format_table(record) for record in records)
+
+
+def _format_table(record: dict) -> dict:
+    cols = record.pop("fields")
+    stored = record.pop("saved_schema", None)
+    taken = record.pop("harvested_at")
+    record.pop("table_snapshot_id", None)
+    record.pop("column_schema_id", None)
+    out = {k: _decode(k, v) for k, v in record.items()}
     if out.get("metadata_level") is None:
         out.pop("metadata_level", None)
     resource = out.pop("resource", None) or {}
     schema_hash = out.pop("schema_hash", None)
     if schema_hash is not None:
-        stored = con.execute("SELECT schema FROM schemas WHERE schema_hash=?", [schema_hash]).fetchone()
         if stored is None:
             raise CatalogVersionError("Catalog schema reference is missing; the catalog may be damaged.")
-        resource["schema"] = json.loads(stored[0])
+        resource["schema"] = json.loads(stored)
     kind, _, field = (out["partitioning"] or "").partition(":")
     out["partition"] = ({"kind": kind, "field": field, "ingestion_time": field == "_PARTITIONTIME",
                          "range": (resource.get("rangePartitioning") or {}).get("range")}
                         if kind else None)
     names = ["path", "type", "mode", "description", "scan_bytes", "policy_tags"]
-    cols = con.execute(
-        f"SELECT {', '.join(names)} FROM columns WHERE snapshot_id = ? AND fqn = ? ORDER BY rowid",
-        [out["snapshot_id"], fqn]).fetchall()
     out["columns"] = [dict(zip(names, c)) for c in cols]
     schema_fields = {}
     def collect_fields(fields, prefix=""):
@@ -670,8 +797,8 @@ def _describe(con, fqn: str) -> dict:
         column["metadata"] = schema_fields.get(path)  # None for snapshots predating full schema retention.
     out["full_scan_usd"] = full_scan_usd(out["type"], out["num_bytes"])
     out["notes"] = _notes(out, out["columns"])
-    taken = con.execute("SELECT taken_at FROM snapshots WHERE snapshot_id = ?", [out["snapshot_id"]]).fetchone()
-    out["harvested_at"] = _iso(taken[0]) if taken else None  # when the numbers were read from BigQuery
+    out["harvested_at"] = _iso(taken)
+    out["source"] = "catalog (tables.get, free)"
     return out
 
 
@@ -760,13 +887,17 @@ def search_routines(con, q: str = "", limit: int = 50, offset: int = 0) -> dict:
     q = text(q, "q", empty=True).strip()
     integer(limit, "limit", 1, SEARCH_LIMIT)
     integer(offset, "offset", 0, 1_000_000)
-    rows = con.execute(f"""
-        WITH latest AS (SELECT dataset, max(snapshot_id) AS snapshot_id FROM snapshots GROUP BY dataset)
+    coverage = con.execute(LATEST + """
+        SELECT coalesce(routines_status, 'unknown'), count(*)
+        FROM latest LEFT JOIN datasets USING (dataset, snapshot_id)
+        GROUP BY 1 ORDER BY 1
+    """).fetchall()
+    rows = con.execute(LATEST + f"""
         SELECT {ROUTINE_COLUMNS} FROM routines JOIN latest USING (dataset, snapshot_id)
         WHERE $q = '' OR contains(lower(fqn), lower($q)) OR contains(lower(description), lower($q))
               OR contains(lower(definition), lower($q))
         ORDER BY fqn LIMIT $limit OFFSET $offset
     """, {"q": q, "limit": limit + 1, "offset": offset}).fetchall()
     # Definitions are excerpts here; describe_routine returns the whole body.
-    return {"items": [_routine(r, definition_chars=1000) for r in rows[:limit]],
+    return {"items": [_routine(r, definition_chars=1000) for r in rows[:limit]], "coverage": dict(coverage),
             "next_offset": offset + limit if len(rows) > limit else None}
