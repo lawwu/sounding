@@ -166,3 +166,46 @@ def test_refresh_remembers_empty_project(monkeypatch):
     with catalog.connect() as con:
         project = catalog.browse(con)["projects"][0]
     assert project["project"] == "empty" and project["datasets"] == []
+
+
+@pytest.mark.parametrize("failure", ["conversion", "save", "disk"])
+def test_sample_failures_leave_browseable_metadata_and_can_be_retried(monkeypatch, failure):
+    c = fake_client(monkeypatch)
+    c.list_rows.return_value = [{"id": 9}]
+    with monkeypatch.context() as patch:
+        error = Mock(side_effect=ValueError("private details"))
+        if failure == "conversion":
+            patch.setattr(bq, "_json_value", error)
+        else:
+            patch.setattr(catalog, "save_sample", error)
+            if failure == "disk":
+                patch.setattr(catalog, "fail_pending_samples", error)
+        outcome = refresh.Job(["p.d"], include_preview_rows=True).run()
+    assert outcome["status"] == "partial" and "process or save" in str(outcome)
+    assert "private details" not in str(outcome)
+    assert ("final sample status" in str(outcome)) == (failure == "disk")
+    with catalog.connect() as con:
+        t = catalog.describe(con, "p.d.t")
+        saved = con.execute("SELECT preview_status FROM tables").fetchone()[0]
+    assert t["preview_status"] == "unavailable" and t["preview_rows"] is None
+    assert saved == ("pending" if failure == "disk" else "unavailable")
+    assert "private details" not in t["preview_message"]
+    c.get_table.side_effect = lambda fqn: remote_table()
+    assert bq.refresh_sample("p.d.t")["preview_rows"] == [{"id": 9}]
+
+
+def test_abandoned_sample_and_old_worker_cannot_replace_manual_sample(seed):
+    from conftest import table_row
+    sid = seed([table_row(preview_status="pending")])
+    # An unclean process exit leaves a lock file with no owner.
+    catalog._sample_lock(sid).touch()
+    with catalog.connect() as con:
+        t = catalog.describe(con, "p.d.t")
+        assert t["preview_status"] == "unavailable" and "interrupted" in t["preview_message"]
+    sample = {"preview_rows": [{"id": 2}], "preview_status": "harvested",
+              "preview_message": None, "preview_sampled_at": dt.datetime.now(dt.UTC)}
+    assert catalog.save_sample("p.d.t", sid, sample)
+    assert not catalog.save_sample("p.d.t", sid, sample | {"preview_rows": []}, pending_only=True)
+    catalog.fail_pending_samples(sid)
+    with catalog.connect() as con:
+        assert catalog.describe(con, "p.d.t")["preview_rows"] == [{"id": 2}]

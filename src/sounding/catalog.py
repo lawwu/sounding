@@ -13,7 +13,7 @@ import os
 import sys
 import uuid
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 import duckdb
@@ -336,7 +336,7 @@ def connect(path: Path | str | None = None, *, write: bool = False):
 
 def save_snapshot(dataset: str, table_rows: list[dict], col_rows: list[dict],
                   dataset_row: dict | None = None, routine_rows: Sequence[dict] = (),
-                  model_rows: Sequence[dict] = ()) -> int:
+                  model_rows: Sequence[dict] = (), *, sample_owner: ExitStack | None = None) -> int:
     """Publish one complete dataset atomically. Failed inserts leave the previous snapshot current."""
     batches = [("tables", table_rows, TABLE_SCHEMA),
                ("datasets", [dataset_row] if dataset_row else [], DATASET_SCHEMA),
@@ -371,6 +371,10 @@ def save_snapshot(dataset: str, table_rows: list[dict], col_rows: list[dict],
                 raise ValueError("Column records must belong to a table in this snapshot.")
             for fqn, rows in by_table.items():
                 column_storage.store(con, identities[fqn], rows)
+            # Establish ownership before pending rows become visible. The caller
+            # retains only this snapshot-specific lock during data downloads.
+            if sample_owner is not None:
+                sample_owner.enter_context(_sampling(sid))
             con.execute("COMMIT")
         except BaseException:
             con.execute("ROLLBACK")
@@ -421,11 +425,48 @@ def _encode(row: dict) -> dict:
             for k, v in row.items()}
 
 
-def save_sample(fqn, snapshot_id, sample):
+def _sample_lock(snapshot_id):
+    return Path(f"{CATALOG.expanduser().resolve()}.samples-{snapshot_id}.lock")
+
+
+@contextmanager
+def _sampling(snapshot_id):
+    path = _sample_lock(snapshot_id)
+    lock = FileLock(path, timeout=0)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with suppress(OSError):
+            path.unlink()
+
+
+def _sampling_active(snapshot_id):
+    """A crashed worker may leave a sidecar but the OS releases its lock."""
+    path = _sample_lock(snapshot_id)
+    if not path.exists():
+        return False
+    try:
+        with FileLock(path, timeout=0):
+            return False
+    except Timeout:
+        return True
+
+
+def fail_pending_samples(snapshot_id):
+    """Finish only pending rows. An explicit sample may have won the race."""
+    with connect(write=True) as con:
+        con.execute("""UPDATE tables SET preview_status='unavailable', preview_message=?
+                       WHERE snapshot_id=? AND preview_status='pending'""",
+                    ["The sample could not be saved. Try loading it again.", snapshot_id])
+
+
+def save_sample(fqn, snapshot_id, sample, *, pending_only=False):
     """Attach data to its metadata snapshot; a slower import cannot alter a newer one."""
     with connect(write=True) as con:
-        row = con.execute(LATEST + " SELECT snapshot_id FROM current_tables WHERE fqn=?", [fqn]).fetchone()
-        if not row or row[0] != snapshot_id:
+        row = con.execute(LATEST + " SELECT snapshot_id,preview_status FROM current_tables WHERE fqn=?", [fqn]).fetchone()
+        if not row or row[0] != snapshot_id or (pending_only and row[1] != "pending"):
             return False
         con.execute("UPDATE tables SET preview_rows=?, preview_status=?, preview_message=?, preview_sampled_at=? WHERE snapshot_id=? AND fqn=?",
                     [json.dumps(sample["preview_rows"]) if sample["preview_rows"] is not None else None,
@@ -590,6 +631,8 @@ def _notes(t: dict, columns: list[dict]) -> list[str]:
 
 def describe(con, fqn: str) -> dict:
     out = _describe(con, fqn)
+    if out.get("preview_status") == "pending" and not _sampling_active(out["snapshot_id"]):
+        out.update(preview_status="unavailable", preview_message="Sample import was interrupted. Try loading it again.")
     out["recommendations"] = recommendations(con, out["dataset"].rsplit(".", 1)[0], table=fqn)
     out["source"] = "catalog (tables.get, free)"
     return out

@@ -18,7 +18,7 @@ import re
 import sys
 import threading
 import uuid
-from contextlib import closing
+from contextlib import ExitStack, closing
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
@@ -252,25 +252,14 @@ def _harvest(c: bigquery.Client, datasets, progress, include_preview_rows):
             col_rows += columns
         routine_rows = [routine_record(r.to_api_repr(), ds) for r in routines]
         dataset_row = dataset_record(dataset_resource, ds, routines_status) | {"models_status": models_status, "models_message": models_message}
-        sid = catalog.save_snapshot(ds, table_rows, col_rows, dataset_row, routine_rows, model_rows)
-        progress.advance()  # Metadata is browseable before sample downloads finish.
-        def get_sample(table):
-            try:
-                sample = table_sample(c, table)
-                fqn = _ref(table.to_api_repr()["tableReference"])
-                catalog.save_sample(fqn, sid, sample)
-                return sample
-            except Exception as error:
-                logging.warning("Sample import failed (%s)", type(error).__name__)
-                return {"preview_status": "unavailable"}
-            finally:
-                progress.advance()
-        sample_rows = []
-        if include_preview_rows:
-            progress.add(len(fetched))
-            with ThreadPoolExecutor(GET_TABLE_WORKERS) as pool:
-                sample_rows = list(pool.map(get_sample, fetched))
         warnings = []
+        pending = [(t, row["fqn"]) for t, row in zip(fetched, table_rows) if row["preview_status"] == "pending"]
+        with ExitStack() as owner:
+            sid = catalog.save_snapshot(ds, table_rows, col_rows, dataset_row, routine_rows, model_rows,
+                                        sample_owner=owner if pending else None)
+            progress.advance()  # Metadata is browseable before sample downloads finish.
+            if pending:
+                warnings.extend(_download_samples(c, sid, pending, progress))
         if models_status != "harvested":
             warnings.append(models_message)
         if routines_status != "harvested":
@@ -278,9 +267,6 @@ def _harvest(c: bigquery.Client, datasets, progress, include_preview_rows):
         denied_policies = sum(p["row_access_policies_status"] not in ("harvested", "not_applicable") for p in policy_rows)
         if denied_policies:
             warnings.append(f"Row-access policy metadata was unavailable for {denied_policies} table(s).")
-        denied_samples = sum(p["preview_status"] not in ("harvested", "not_applicable") for p in sample_rows)
-        if denied_samples:
-            warnings.append(f"Row samples were unavailable for {denied_samples} table(s).")
         progress.add()
         try:
             if dataset_resource.get("location"):
@@ -321,6 +307,39 @@ def _harvest(c: bigquery.Client, datasets, progress, include_preview_rows):
     receipt["source"] += " Recommender API reads are free (https://cloud.google.com/recommender/pricing); daily cached results may be reused."
     return receipt | {"get_calls": counts, "coverage": coverage}
 
+
+
+def _download_samples(c, sid, pending, progress):
+    def download(item):
+        table, fqn = item
+        try:
+            sample = table_sample(c, table)
+            if not catalog.save_sample(fqn, sid, sample, pending_only=True):
+                return "superseded"
+            return sample["preview_status"]
+        except Exception as error:
+            logging.warning("Sample import failed (%s)", type(error).__name__)
+            return "failed"
+        finally:
+            progress.advance()
+
+    progress.add(len(pending))
+    with ThreadPoolExecutor(GET_TABLE_WORKERS) as pool:
+        results = list(pool.map(download, pending))
+    warnings = []
+    unavailable = sum(status not in ("harvested", "superseded") for status in results)
+    if unavailable:
+        warnings.append(f"Row samples were unavailable for {unavailable} table(s).")
+    if "superseded" in results:
+        warnings.append("Some samples were skipped because newer data was already published.")
+    if "failed" in results:
+        warnings.append(f"Could not process or save {results.count('failed')} row sample(s).")
+        try:
+            catalog.fail_pending_samples(sid)
+        except Exception as error:
+            logging.warning("Sample status update failed (%s)", type(error).__name__)
+            warnings.append("The final sample status could not be saved. Reload the table to retry.")
+    return warnings
 
 
 INVENTORY_FIELDS = "tableReference,type,numRows,numBytes,creationTime,lastModifiedTime,location,expirationTime"
