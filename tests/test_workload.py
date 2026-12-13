@@ -232,3 +232,40 @@ def test_job_inspection_uses_only_free_get_and_sql_is_opt_in(monkeypatch):
     assert bq.inspect_query_job("costly", "US", include_sql=True)["sql"] == "SELECT 'private'"
     c.get_job.assert_called_with("costly", project="p", location="US")
     c.query.assert_not_called()
+
+
+@pytest.mark.parametrize("error, expected", [(BadRequest("private"), "rejected"), (TimeoutError(), "unknown")])
+def test_submission_failure_preserves_request_identity_without_resubmitting(monkeypatch, error, expected):
+    c, preview, _ = monitor_client(monkeypatch)
+    c.query.side_effect = [preview, error]
+    report = bq.query_opportunities("EU", allow_billed=True)
+    assert report["status"] == "failed" and report["preview_receipt"]["free"]
+    receipt = report["receipt"]
+    assert receipt["submission"] == expected and receipt["job_id"] is None
+    assert receipt["requested_job_id"] == c.query.call_args.kwargs["job_id"]
+    assert receipt["job_project"] == "billing-project" and receipt["location"] == "EU"
+    assert receipt["billed_bytes"] is None and "private" not in str(report)
+    assert c.query.call_count == 2 and c.query.call_args.kwargs["retry"] is None
+    c.close.assert_called_once()
+    with catalog.connect() as con:
+        assert catalog.workload_report(con) == report
+
+
+def test_conversion_failure_keeps_paid_receipt(monkeypatch):
+    c, _, _ = monitor_client(monkeypatch, rows=[{"total_candidates": 1}])
+    report = bq.query_opportunities("EU", allow_billed=True)
+    assert report["status"] == "failed" and report["total_candidates"] is None
+    assert report["receipt"]["job_id"] == "scan"
+    assert report["receipt"]["billed_bytes"] == 10 * 1024**2
+    assert report["opportunities"] == [] and c.query.call_count == 2
+    with catalog.connect() as con:
+        assert catalog.workload_report(con) == report
+
+
+def test_failed_preview_never_submits_or_loses_cli_json(monkeypatch):
+    c, _, _ = monitor_client(monkeypatch)
+    c.query.side_effect = BadRequest("private")
+    result = bq.query_opportunities("EU", allow_billed=True)
+    assert result["status"] == "failed" and result["receipt"] is None
+    assert "private" not in str(result) and c.query.call_count == 1
+    c.close.assert_called_once()
