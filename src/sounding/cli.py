@@ -175,6 +175,9 @@ def _main() -> None:
         while offset is not None:
             with catalog.connect() as con:
                 page = catalog.search(con, a.q, offset=offset, project=a.project, dataset=a.dataset)
+            if offset == 0 and a.q and page["inventory_tables"]:
+                print(f"{page['inventory_tables']} table(s) searched by name only. Load schemas to search columns.",
+                      file=sys.stderr)
             for r in page["items"]:
                 size = "unknown" if r["bytes"] is None else f"{r['bytes'] / 1e9:.2f} GB"
                 rows = "unknown" if r["rows"] is None else f"{r['rows']:,}"
@@ -207,6 +210,9 @@ def _main() -> None:
         while offset is not None:
             with catalog.connect() as con:
                 page = catalog.search_routines(con, a.q, offset=offset)
+            if offset == 0 and a.q and page["inventory_tables"]:
+                print(f"{page['inventory_tables']} table(s) searched by name only. Load schemas to search columns.",
+                      file=sys.stderr)
             for r in page["items"]:
                 returns = f" -> {r['returns']}" if r["returns"] else ""
                 print(f"{r['type'] or '':<22} {r['routine']}{r['signature']}{returns}")

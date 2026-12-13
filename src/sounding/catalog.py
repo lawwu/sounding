@@ -537,34 +537,45 @@ def search(con, q: str = "", limit: int = 50, offset: int = 0, *,
     integer(offset, "offset", 0, 1_000_000)
     text(project, "project", empty=True)
     text(dataset, "dataset", empty=True)
-    # contains() treats %, _, and backslashes literally; parameters protect SQL syntax.
-    rows = con.execute(LATEST + """, matched AS (
-        SELECT c.snapshot_id, c.fqn, c.path,
-               row_number() OVER (PARTITION BY c.snapshot_id, c.fqn ORDER BY c.path) AS rn,
-               count(*) OVER (PARTITION BY c.snapshot_id, c.fqn) AS total
-        FROM columns c JOIN current_tables t USING (snapshot_id, fqn)
-        WHERE $q <> '' AND contains(lower(c.path), lower($q))
+    # Search a shared schema once, even for thousands of shards. Filter the
+    # scope first and keep its inventory count even if the page has no matches.
+    rows = con.execute(LATEST + """, scoped AS (
+        SELECT fqn, type, num_rows, num_bytes, modified, description, column_schema_id, metadata_level
+        FROM current_tables
+        WHERE ($project = '' OR regexp_replace(dataset, '[.][^.]+$', '') = $project)
+          AND ($dataset = '' OR dataset = $dataset)
+    ), matched AS (
+        SELECT column_schema_id, path,
+               row_number() OVER (PARTITION BY column_schema_id ORDER BY path) AS rn,
+               count(*) OVER (PARTITION BY column_schema_id) AS total
+        FROM column_definitions
+        WHERE $q <> '' AND column_schema_id IN (SELECT column_schema_id FROM scoped)
+          AND (contains(lower(path), lower($q)) OR contains(lower(description), lower($q)))
     ), matches AS (
-        SELECT snapshot_id, fqn, list(path ORDER BY path) AS paths, max(total) AS total
-        FROM matched WHERE rn <= $match_limit GROUP BY snapshot_id, fqn
+        SELECT column_schema_id, list(path ORDER BY path) AS paths, max(total) AS total
+        FROM matched WHERE rn <= $match_limit GROUP BY column_schema_id
+    ), page AS (
+        SELECT t.fqn, t.type, t.num_rows, t.num_bytes, t.modified,
+               substr(t.description, greatest(1, strpos(lower(t.description), lower($q)) - 100), 1000) AS excerpt,
+               m.paths, coalesce(m.total, 0) AS total, t.metadata_level
+        FROM scoped t LEFT JOIN matches m USING (column_schema_id)
+        WHERE $q = '' OR contains(lower(t.fqn), lower($q))
+            OR contains(lower(t.description), lower($q)) OR m.total > 0
+        ORDER BY t.num_bytes DESC NULLS LAST, t.fqn
+        LIMIT $limit OFFSET $offset
     )
-    SELECT t.fqn, t.type, t.num_rows, t.num_bytes, t.modified,
-           substr(t.description, 1, 1000), m.paths, coalesce(m.total, 0)
-    FROM current_tables t LEFT JOIN matches m USING (snapshot_id, fqn)
-    WHERE ($q = '' OR contains(lower(t.fqn), lower($q))
-        OR contains(lower(t.description), lower($q)) OR m.total > 0)
-      AND ($project = '' OR regexp_replace(t.dataset, '[.][^.]+$', '') = $project)
-      AND ($dataset = '' OR t.dataset = $dataset)
-    ORDER BY t.num_bytes DESC NULLS LAST, t.fqn
-    LIMIT $limit OFFSET $offset
+    SELECT page.*, coverage.inventory_tables
+    FROM (SELECT count(*) AS inventory_tables FROM scoped WHERE metadata_level='inventory') coverage
+    LEFT JOIN page ON true ORDER BY page.num_bytes DESC NULLS LAST, page.fqn
     """, {"q": q, "match_limit": MATCH_LIMIT, "limit": limit + 1, "offset": offset,
           "project": project, "dataset": dataset}).fetchall()
     return {"items": [
         {"table": r[0], "type": r[1], "rows": r[2], "bytes": r[3],
          "full_scan_usd": full_scan_usd(r[1], r[3]), "modified": _iso(r[4]), "description": r[5],
-         "matched_columns": r[6] or [], "matched_column_count": r[7], "source": "catalog (free)"}
-        for r in rows[:limit]],
-        "next_offset": offset + limit if len(rows) > limit else None}
+         "matched_columns": r[6] or [], "matched_column_count": r[7],
+         "metadata_level": r[8] or "full", "source": "catalog (free)"}
+        for r in rows[:limit] if r[0] is not None],
+        "inventory_tables": rows[0][9], "next_offset": offset + limit if len(rows) > limit else None}
 
 
 def browse(con) -> dict:
@@ -578,11 +589,13 @@ def browse(con) -> dict:
         SELECT l.dataset, s.taken_at, d.location, d.description,
                count(t.fqn), sum(t.num_bytes), count(*) FILTER (WHERE t.fqn IS NOT NULL AND t.num_bytes IS NULL),
                (SELECT count(*) FROM routines r WHERE r.snapshot_id = l.snapshot_id),
-               (SELECT count(*) FROM models m WHERE m.snapshot_id = l.snapshot_id)
+               (SELECT count(*) FROM models m WHERE m.snapshot_id = l.snapshot_id),
+               d.routines_status, d.models_status
         FROM latest l JOIN snapshots s USING (dataset, snapshot_id)
         LEFT JOIN datasets d USING (dataset, snapshot_id)
         LEFT JOIN current_tables t USING (dataset, snapshot_id)
-        GROUP BY l.dataset, l.snapshot_id, s.taken_at, d.location, d.description ORDER BY l.dataset
+        GROUP BY l.dataset, l.snapshot_id, s.taken_at, d.location, d.description, d.routines_status, d.models_status
+        ORDER BY l.dataset
     """).fetchall()
     projects: dict[str, dict] = {r[0]: {"project": r[0], "datasets": [], "tables": 0, "routines": 0, "models": 0}
                 for r in con.execute("SELECT project FROM projects ORDER BY project").fetchall()}
@@ -591,21 +604,30 @@ def browse(con) -> dict:
         node = projects.setdefault(project, {"project": project, "datasets": [], "tables": 0, "routines": 0, "models": 0})
         node["datasets"].append({"dataset": r[0], "dataset_id": dataset_id, "harvested_at": _iso(r[1]),
                                  "location": r[2], "description": r[3], "tables": r[4],
-                                 "bytes": r[5] if not r[6] else None, "routines": r[7], "models": r[8]})
+                                 "bytes": r[5] if not r[6] else None, "known_bytes": r[5], "unknown_size_tables": r[6],
+                                 "routines": r[7], "models": r[8], "routines_status": r[9], "models_status": r[10]})
         node["tables"] += r[4]
         node["routines"] += r[7]
         node["models"] += r[8]
+    for node in projects.values():
+        for kind in ("routines", "models"):
+            node[kind + "_complete"] = all(d[kind + "_status"] == "harvested" for d in node["datasets"])
     return {"projects": [projects[key] for key in sorted(projects)]}
 
 
 def stats(con) -> dict:
     r = con.execute(LATEST + """
-        SELECT (SELECT count(*) FROM latest), count(*), coalesce(sum(num_bytes), 0),
+        SELECT (SELECT count(*) FROM latest), count(*), sum(num_bytes),
                (SELECT max(taken_at) FROM snapshots JOIN latest USING (dataset, snapshot_id)),
-               (SELECT count(*) FROM routines JOIN latest USING (dataset, snapshot_id))
+               (SELECT count(*) FROM routines JOIN latest USING (dataset, snapshot_id)),
+               count(*) FILTER (WHERE num_bytes IS NULL),
+               (SELECT count(*) = 0 FROM latest LEFT JOIN datasets USING (dataset, snapshot_id)
+                WHERE routines_status IS DISTINCT FROM 'harvested')
         FROM current_tables
     """).fetchone()
-    return {"datasets": r[0], "tables": r[1], "bytes": r[2], "harvested_at": _iso(r[3]), "routines": r[4]}
+    known = r[2] if r[1] else 0
+    return {"datasets": r[0], "tables": r[1], "bytes": None if r[5] else known, "known_bytes": known,
+            "unknown_size_tables": r[5], "harvested_at": _iso(r[3]), "routines": r[4], "routines_complete": r[6]}
 
 
 def _notes(t: dict, columns: list[dict]) -> list[str]:

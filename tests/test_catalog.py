@@ -207,7 +207,8 @@ def test_v2_catalog_is_upgraded_in_place(tmp_path, capsys):
         t = catalog.describe(con, "p.d.t")
         d = catalog.describe_dataset(con, "p.d")
         assert catalog.stats(con) | {"harvested_at": None} == {
-            "datasets": 1, "tables": 1, "bytes": 100, "harvested_at": None, "routines": 0}
+            "datasets": 1, "tables": 1, "bytes": 100, "known_bytes": 100, "unknown_size_tables": 0,
+            "harvested_at": None, "routines": 0, "routines_complete": False}
     assert f"upgraded the catalog to schema {catalog.SCHEMA_VERSION}" in capsys.readouterr().err
     assert list(tmp_path.glob("v2.v*")) == []  # upgraded, not moved aside
     assert t["num_rows"] == 5 and t["columns"][0]["path"] == "id"
@@ -287,3 +288,47 @@ def test_page_formatting_happens_outside_lock_without_decoding_saved_data(seed, 
         assert not decoded
     assert list(page) == expected
     assert "preview_rows" not in decoded
+
+
+def test_search_explains_field_and_late_description_matches_and_inventory_scope(seed):
+    seed([table_row("p.d.a"), table_row("p.d.b"), table_row("p.d.inv", metadata_level="inventory"),
+          table_row("p.d.c", description="x" * 1200 + "Hello 100%")],
+         [column_row("price", "p.d." + name, description="Hello 100%") for name in "ab"])
+    seed([table_row("p.other.inv", metadata_level="inventory")], [], dataset="p.other")
+    with catalog.connect() as con:
+        miss = catalog.search(con, "not-present", dataset="p.d")
+        assert miss == {"items": [], "inventory_tables": 1, "next_offset": None}
+        assert catalog.search(con, "anything", project="unrelated")["inventory_tables"] == 0
+        assert catalog.search(con, offset=80)["inventory_tables"] == 2
+        assert catalog.search(con, "inv")["items"][0]["metadata_level"] == "inventory"
+        a, b, c = catalog.search(con, "HELLO 100%")["items"]
+        assert a["matched_columns"] == b["matched_columns"] == ["price"]
+        assert b["metadata_level"] == "full"
+        assert "Hello 100%" in c["description"] and len(c["description"]) <= 1000
+        assert catalog.export_keys(con, "HELLO 100%") == []  # Export still matches names only.
+
+
+@pytest.mark.parametrize("sizes,known,total,missing", [
+    ([], 0, 0, 0), ([0], 0, 0, 0), ([None], None, None, 1),
+    ([10, None], 10, None, 1), ([10, 20], 30, 30, 0)])
+def test_size_coverage(seed, sizes, known, total, missing):
+    seed([table_row(f"p.d.t{i}", num_bytes=n) for i, n in enumerate(sizes)], [])
+    with catalog.connect() as con:
+        stats = catalog.stats(con)
+        assert (stats["known_bytes"], stats["bytes"], stats["unknown_size_tables"]) == (known, total, missing)
+        dataset = catalog.browse(con)["projects"][0]["datasets"][0]
+        assert dataset["unknown_size_tables"] == missing
+        if sizes:
+            assert dataset["bytes"] == total and dataset["known_bytes"] == known
+
+
+def test_optional_metadata_coverage_distinguishes_unknown_from_empty():
+    for ds, status in [("a.denied", "denied"), ("b.empty", "harvested"), ("a.names", "not_requested")]:
+        catalog.save_snapshot(ds, [], [], {"dataset": ds, "routines_status": status, "models_status": status})
+    with catalog.connect() as con:
+        partial, complete = catalog.browse(con)["projects"]
+        assert partial["routines"] == complete["routines"] == 0
+        assert not partial["routines_complete"] and not partial["models_complete"]
+        assert complete["routines_complete"] and complete["models_complete"]
+        assert [d["routines_status"] for d in partial["datasets"]] == ["denied", "not_requested"]
+        assert not catalog.stats(con)["routines_complete"]

@@ -244,3 +244,9 @@ def test_export_retains_selected_snapshots_across_refresh(seed, monkeypatch, cap
     assert code == 0 and out.err.strip() == f"{len(tables)} tables"
     assert [t["fqn"] for t in tables] == ["p.d.a", "p.d.b", "p.d.c"]
     assert all(t["snapshot_id"] == first and t["columns"][0]["path"] == "original" for t in tables)
+
+
+def test_show_reports_name_only_scope_even_on_a_miss(seed, monkeypatch, capsys):
+    seed([table_row(metadata_level="inventory")], [])
+    code, out = run(monkeypatch, capsys, "show", "not-found")
+    assert code == 0 and not out.out and "1 table(s) searched by name only" in out.err

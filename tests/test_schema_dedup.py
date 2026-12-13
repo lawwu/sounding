@@ -10,8 +10,20 @@ from sounding import bq, catalog
 from test_bq import fake_client, remote_table, field
 
 
+def legacy_search(con) -> dict:
+    # The new search uses shared schema IDs introduced in v7. Build the
+    # pre-migration expectation from the legacy table rows independently.
+    rows = con.execute(catalog.LATEST + """ SELECT fqn, type, num_rows, num_bytes, modified, description
+        FROM current_tables ORDER BY num_bytes DESC NULLS LAST, fqn""").fetchall()
+    return {"items": [{"table": fqn, "type": kind, "rows": n, "bytes": size,
+               "full_scan_usd": catalog.full_scan_usd(kind, size), "modified": catalog._iso(modified),
+               "description": description, "matched_columns": [], "matched_column_count": 0,
+               "metadata_level": "full", "source": "catalog (free)"}
+              for fqn, kind, n, size, modified, description in rows], "inventory_tables": 0, "next_offset": None}
+
+
 def outputs(con):
-    tables = catalog.search(con, limit=100)
+    tables = legacy_search(con) if catalog._version(con) in (5, 6) else catalog.search(con, limit=100)
     datasets = con.execute('SELECT DISTINCT dataset FROM snapshots ORDER BY dataset').fetchall()
     return json.dumps({"stats": catalog.stats(con), "browse": catalog.browse(con), "search": tables,
         "tables": [catalog.describe(con, t["table"]) for t in tables["items"]],
