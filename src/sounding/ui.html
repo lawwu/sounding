@@ -136,6 +136,10 @@
   .receipt.unconfirmed { color: var(--warn); }
   .receipt code { font-family: var(--mono); font-size: 11px; }
   .report-total { font-size: 18px; font-weight: 600; margin: 12px 0 4px; }
+  .saved-report { display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%; text-align: left;
+                  gap: 4px 12px; margin-bottom: 8px; padding: 12px; font-size: 14px; }
+  .saved-report .hint { grid-column: 1 / -1; }
+  #detail > button:first-child { margin-top: 20px; }
   .err { color: var(--bad); font-size: 12px; white-space: pre-wrap; }
   .hint { color: var(--muted); font-size: 12px; font-weight: 400; text-transform: none; letter-spacing: 0; }
   @media (min-width: 761px) and (max-width: 1100px) {

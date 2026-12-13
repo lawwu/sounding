@@ -58,8 +58,84 @@ function reportPage() {
   history.replaceState(null, "", "#cost-report");
   $("#detail").innerHTML = `<h2 class="overview-title">Cost report</h2><p class="desc">See jobs your Google identity ran in the configured job project, using the free jobs API.</p>
     <div class="toolbar"><label>Time window<select id="report-window"><option value="24">24 hours</option><option value="168">7 days</option><option value="720">30 days</option><option value="4320">180 days</option></select></label><button id="load-report" class="primary">Load cost report</button></div>
-    <p class="hint">Uses existing Google credentials. Scan-price equivalents are not your Cloud Billing invoice.</p>`;
+    <p class="hint">Uses existing Google credentials. Scan-price equivalents are not your Cloud Billing invoice.</p>
+    <h3>Saved workload scans</h3>
+    <p>Review previous query opportunities, job IDs and billing receipts on this computer. No Google calls.</p>
+    <button data-saved-reports>Browse saved reports</button>`;
   $("#load-report").onclick = () => costReport(Number($("#report-window").value));
+}
+
+const localTime = value => value ? esc(new Date(value).toLocaleString()) : "Unknown";
+const scanScope = r => `${esc(r.project)} · ${esc(r.location)} · ${r.scope === "project" ? "project jobs" : r.scope === "user" ? "my jobs" : "unknown scope"}`;
+let reportFilters = {project:"", location:"", scope:"", offset:0};
+
+async function savedReportsPage(filters = reportFilters) {
+  reportFilters = filters;
+  const {project, location, scope, offset} = filters;
+  setPage("report"); detailKind = "saved-reports"; const my = ++viewSeq; ++renderSeq;
+  history.replaceState(null, "", "#query-reports");
+  $("#detail").innerHTML = `<h2 class="overview-title">Saved workload scans</h2>
+    <p class="desc">Reports on this computer, newest first. Browsing these results never starts a scan.</p>
+    <form class="toolbar" id="saved-filters">
+      <label>Project<input id="saved-project" placeholder="All projects" value="${esc(project)}"></label>
+      <label>Location<input id="saved-location" placeholder="All locations" value="${esc(location)}"></label>
+      <label>Visibility<select id="saved-scope"><option value="">All scopes</option><option value="user">My jobs</option><option value="project">Project jobs</option></select></label>
+      <button type="submit">Filter</button></form>
+    <div id="saved-list" aria-live="polite">Looking for saved reports…</div>`;
+  $("#saved-scope").value = scope;
+  $("#saved-filters").onsubmit = e => {
+    e.preventDefault();
+    savedReportsPage({project:$("#saved-project").value.trim(), location:$("#saved-location").value.trim(),
+      scope:$("#saved-scope").value, offset:0});
+  };
+  try {
+    const page = await api(`/api/query-reports?project=${encodeURIComponent(project)}&location=${encodeURIComponent(location)}&scope=${encodeURIComponent(scope)}&offset=${offset}`);
+    if (my !== viewSeq) return;
+    $("#saved-list").innerHTML = (page.items.length ? page.items.map(r => `<button class="saved-report" data-report-id="${esc(r.report_id)}">
+      <strong>${scanScope(r)}</strong><span class="status-${esc(r.status)}">${esc(r.status)}</span>
+      <span class="hint">Saved ${localTime(r.saved_at)} · job project ${esc(r.job_project || "unknown")}</span></button>`).join("")
+      : '<p>No saved reports match this scope.</p>') +
+      `<div class="toolbar">${offset ? '<button id="newer-reports">Newer reports</button>' : ""}${page.next_offset != null ? '<button id="older-reports">Older reports</button>' : ""}</div>`;
+    if (offset) $("#newer-reports").onclick = () => savedReportsPage({...filters, offset:Math.max(0, offset - 20)});
+    if (page.next_offset != null) $("#older-reports").onclick = () => savedReportsPage({...filters, offset:page.next_offset});
+  } catch (err) { if (my === viewSeq) $("#saved-list").textContent = err.message; }
+}
+
+function savedScanHtml(r) {
+  const receipt = r.receipt || {};
+  const opportunities = r.opportunities || [];
+  return `<button data-saved-reports>← Saved reports</button><h2 class="overview-title">${scanScope(r)}</h2>
+    <div class="chips"><span class="chip">${esc(r.status)}</span><span class="chip">Saved ${localTime(r.saved_at)}</span></div>
+    <p>${localTime(r.since)} – ${localTime(r.until)} · job project <code>${esc(r.job_project)}</code></p>
+    <p class="hint">Local report <code>${esc(r.report_id)}</code> · Values describe the original scan.</p>
+    ${r.error ? `<p class="err">${esc(r.error)}</p>` : ""}
+    <h3>Scan receipt</h3>
+    <p>${esc(receipt.submission || receipt.state || "Status unavailable")} · ${receipt.job_id ? "Job" : "Requested job ID"} <code>${esc(receipt.job_id || receipt.requested_job_id || "unknown")}</code></p>
+    <p>Billed bytes ${bytes(receipt.billed_bytes)} · Slot seconds ${receipt.slot_ms == null ? "unknown" : num(receipt.slot_ms / 1000)} · On-demand equivalent ${usd(receipt.usd_on_demand_equivalent)}</p>
+    <details><summary>Receipt and preview evidence</summary><pre>${esc(JSON.stringify({receipt, preview_receipt:r.preview_receipt}, null, 2))}</pre></details>
+    <details ${r.status === "failed" ? "open" : ""}><summary>Scope and limitations</summary>${(r.warnings || []).map(w => `<p>${esc(w)}</p>`).join("")}</details>
+    <h3>Query opportunities</h3>
+    ${r.status === "failed" ? '<p class="notes">Results are incomplete. Check the receipt before retrying.</p>' :
+      `<p class="hint">${num(opportunities.length)} of ${num(r.total_candidates)} candidates · ranked by ${r.rank_by === "slot_ms" ? "slot time" : "billed bytes"}. These are leads for investigation.</p>`}
+    ${opportunities.map((o,i) => `<article class="refresh-box">
+      <strong>${i+1}. ${esc(o.statement_type)} · ${num(o.executions)} runs</strong>
+      <p>Billed bytes ${bytes(o.billed_bytes)} · Slot seconds ${o.slot_ms == null ? "unknown" : num(o.slot_ms/1000)}</p>
+      ${(o.findings || []).map(f => `<p><b>${esc(f.signal.replaceAll("_", " "))}</b> · ${esc(f.next_step)}</p>`).join("")}
+      ${(o.warnings || []).map(w => `<p class="hint">${esc(w)}</p>`).join("")}
+      <div class="hint">Representative job IDs</div>${(o.sample_jobs || []).map(j => `<div><code>${esc(j.job_id)}</code> · ${localTime(j.creation_time)}</div>`).join("") || "None saved"}
+    </article>`).join("")}`;
+}
+
+async function savedReport(id) {
+  setPage("report"); detailKind = "saved-report"; const my = ++viewSeq; ++renderSeq;
+  history.replaceState(null, "", "#query-report/" + encodeURIComponent(id));
+  $("#detail").textContent = "Reading saved report…";
+  try {
+    const report = await api("/api/query-report?report_id=" + encodeURIComponent(id));
+    if (my === viewSeq) $("#detail").innerHTML = savedScanHtml(report);
+  } catch (err) {
+    if (my === viewSeq) $("#detail").innerHTML = `<button data-saved-reports>← Saved reports</button><p class="err">${esc(err.message)}</p>`;
+  }
 }
 
 async function docsPage() {
@@ -613,6 +689,20 @@ async function open(fqn) {
   catch (err) { if (my === viewSeq) $("#detail").innerHTML = `<div class="err">${esc(err.message)}</div>`; }
 }
 
+function costSummary(r) {
+  const complete = r.complete === true && r.billed_bytes != null && !r.truncated && !r.unreachable?.length && !r.missing_billed_jobs;
+  if (complete) return `<div class="report-total num">${num(r.job_count)} jobs · ${bytes(r.billed_bytes)} billed · ${usd(r.usd_on_demand)}</div>
+    ${!r.job_count ? '<div class="receipt">✓ No jobs returned for this identity, project and window.</div>' : ""}`;
+  const reasons = [];
+  if (r.unreachable?.length) reasons.push("Usage is unknown in " + esc(r.unreachable.join(", ")) + ".");
+  if (r.truncated) reasons.push(`Only the newest ${num(r.job_count)} jobs were returned.`);
+  if (r.missing_billed_jobs) reasons.push(`${num(r.missing_billed_jobs)} query jobs have no reported billing data.`);
+  return `<div class="report-total num">Window total unknown</div>
+    <div class="notes"><strong>Incomplete history.</strong> ${reasons.join(" ")}
+    ${!r.job_count ? "No jobs were returned from reachable locations." : num(r.job_count) + " jobs listed."}
+    ${r.known_billed_jobs ? `Known subtotal · ${bytes(r.known_billed_bytes)} billed across ${num(r.known_billed_jobs)} query jobs.` : ""}</div>`;
+}
+
 async function costReport(hours = 24) {
   setPage("report");
   history.replaceState(null, "", "#cost-report");
@@ -628,13 +718,13 @@ async function costReport(hours = 24) {
     const windows = [[24, "24 hours"], [168, "7 days"], [720, "30 days"], [4320, "180 days"]];
     $("#detail").innerHTML = `<h2>Cost report · ${esc(r.project)}</h2>
       <div class="chips">${windows.map(([h, label]) => `<button data-hours="${h}"${h === r.hours ? " disabled" : ""}>${label}</button>`).join("")}</div>
-      <div class="report-total num">${r.job_count} jobs · ${r.billed_bytes == null ? "billed bytes unknown" : `${bytes(r.billed_bytes)} billed`} · ${usd(r.usd_on_demand)}</div>
+      ${costSummary(r)}
       <div class="hint">${esc(new Date(r.since).toLocaleString())} – ${esc(new Date(r.until).toLocaleString())}<br>${esc(r.source)}<br>${esc(r.price_basis)}${r.warnings.length ? "<br>" + r.warnings.map(esc).join("<br>") : ""}</div>
-      <h3>Top offending queries</h3><div class="toolbar"><label>Compare<select id="offender-mode"><option value="groups">Repeated queries combined</option><option value="runs">Individual runs</option></select></label><label>Rank by<select id="offender-rank"><option value="bytes">Billed bytes / scan cost</option><option value="slots">Slot time</option><option value="runs">Execution count</option></select></label></div><p class="hint">Top 20 within the scanned history. Repeated queries match exact SQL, including formatting and literals. Slot time helps identify heavy capacity workloads; scan list prices are not your invoice.</p><div id="offenders"></div>
+      <h3>Top queries by usage</h3><div class="toolbar"><label>Compare<select id="offender-mode"><option value="groups">Repeated queries combined</option><option value="runs">Individual runs</option></select></label><label>Rank by<select id="offender-rank"><option value="bytes">Billed bytes / scan cost</option><option value="slots">Slot time</option><option value="runs">Execution count</option></select></label></div><p class="hint">Top 20 within the scanned history. Repeated queries match exact SQL, including formatting and literals. Slot time helps identify heavy capacity workloads; scan list prices are not your invoice.</p><div id="offenders"></div>
       ${r.jobs.length ? `<h3>Jobs</h3><p class="hint">Show query fetches SQL on demand using the free jobs API. It does not execute or save the query.</p><div class="scroll"><table><thead><tr><th>Created</th><th>Job</th><th>Type</th><th>State</th><th>Billed</th><th>List price</th><th>Cache</th><th>Query</th></tr></thead><tbody>
         ${r.jobs.map((j, i) => `<tr><td>${esc(new Date(j.created).toLocaleString())}</td><td class="path">${esc(j.job_id)}</td><td>${esc(j.statement_type || j.type)}</td><td>${esc(j.state)}</td>
           <td class="num">${bytes(j.billed_bytes)}</td><td class="num">${usd(j.usd_on_demand)}</td><td>${j.cache_hit ? "hit" : ""}</td><td>${j.type === "query" ? `<button data-report-query="${i}">Show query</button>` : "—"}</td></tr>${j.type === "query" ? `<tr id="report-query-row-${i}" hidden><td colspan="8"><div id="report-query-${i}"></div></td></tr>` : ""}`).join("")}</tbody></table></div>`
-        : `<div class="receipt">✓ No jobs: nothing you ran in this project during this window could have been billed.</div>`}`;
+        : ""}<p><button data-saved-reports>Browse saved reports</button></p>`;
     $("#detail").querySelectorAll("[data-hours]").forEach(b => b.onclick = () => costReport(Number(b.dataset.hours)));
     const rank = () => renderCostRanking(r, my);
     $("#offender-mode").onchange = rank; $("#offender-rank").onchange = rank; rank();
@@ -645,6 +735,13 @@ async function costReport(hours = 24) {
   } catch (err) { if (my === viewSeq) $("#detail").innerHTML = `<div class="err">${esc(err.message)}</div>`; }
 }
 
+function rankedMetric(g, kind) {
+  const missing = kind === "bytes" ? g.unknown_billed : g.unknown_slots;
+  if (missing === g.executions) return "Unknown";
+  const value = kind === "bytes" ? bytes(g.known_billed_bytes) : num(g.known_slot_ms / 1000);
+  return value + (missing ? ` + ${num(missing)} unknown` : "");
+}
+
 function renderCostRanking(report, view) {
   const groups = $("#offender-mode").value !== "runs";
   const rows = groups ? [...(report.query_groups || [])] : report.jobs.filter(j => j.type === "query" && !j.parent_job_id).map(j => ({
@@ -653,7 +750,7 @@ function renderCostRanking(report, view) {
   const field = {slots:"known_slot_ms",runs:"executions"}[$("#offender-rank").value] || "known_billed_bytes";
   rows.sort((a,b) => b[field] - a[field]);
   const top = rows.slice(0,20), generation = ++renderSeq;
-  $("#offenders").innerHTML = top.length ? `<div class="scroll"><table><thead><tr><th>Rank / representative job</th><th>Runs</th><th>Total billed</th><th>Scan list price</th><th>Slot seconds</th><th>SQL</th></tr></thead><tbody>${top.map((g,i) => `<tr><td>${i+1}. <code>${esc(g.representative.job_id)}</code>${groups && g.grouped === false ? '<br><small>SQL unavailable; ungrouped</small>' : ""}</td><td>${num(g.executions)}</td><td>${bytes(g.known_billed_bytes)}${g.unknown_billed ? ` + ${g.unknown_billed} unknown` : ""}</td><td>${usd(g.usd_on_demand)}</td><td>${num(g.known_slot_ms / 1000)}${g.unknown_slots ? ` + ${g.unknown_slots} unknown` : ""}</td><td><button data-offender="${i}">Show query</button></td></tr><tr id="report-query-row-top-${generation}-${i}" hidden><td colspan="6"><div id="report-query-top-${generation}-${i}"></div></td></tr>`).join("")}</tbody></table></div>` : '<p class="hint">No query jobs in the scanned history.</p>';
+  $("#offenders").innerHTML = top.length ? `<div class="scroll"><table><thead><tr><th>Rank / representative job</th><th>Runs</th><th>Total billed</th><th>Scan list price</th><th>Slot seconds</th><th>SQL</th></tr></thead><tbody>${top.map((g,i) => `<tr><td>${i+1}. <code>${esc(g.representative.job_id)}</code>${groups && g.grouped === false ? '<br><small>SQL unavailable; ungrouped</small>' : ""}</td><td>${num(g.executions)}</td><td>${rankedMetric(g, "bytes")}</td><td>${usd(g.usd_on_demand)}</td><td>${rankedMetric(g, "slots")}</td><td><button data-offender="${i}">Show query</button></td></tr><tr id="report-query-row-top-${generation}-${i}" hidden><td colspan="6"><div id="report-query-top-${generation}-${i}"></div></td></tr>`).join("")}</tbody></table></div>` : '<p class="hint">No query jobs in the scanned history.</p>';
   $("#offenders").querySelectorAll("[data-offender]").forEach(button => {
     const i = Number(button.dataset.offender);
     button.onclick = () => showReportQuery(top[i].representative, `top-${generation}-${i}`, button, view);
@@ -690,6 +787,9 @@ $("#app-menu").addEventListener("click", e => { const b = e.target.closest("[dat
 $("#refresh-banner").addEventListener("click", () => refreshPage());
 $("#all-tables").onclick = () => overview();
 function navigateCatalog(e) {
+  const saved = e.target.closest("[data-report-id]");
+  if (saved) return savedReport(saved.dataset.reportId);
+  if (e.target.closest("[data-saved-reports]")) return savedReportsPage();
   const model = e.target.closest("[data-model]"), table = e.target.closest("[data-open-table]");
   if (model) return openModel(model.dataset.model);
   if (table) return open(table.dataset.openTable);
@@ -739,6 +839,8 @@ if (location.hash.startsWith("#project/")) overview(decodeURIComponent(location.
 else if (location.hash.startsWith("#dataset/")) openDataset(decodeURIComponent(location.hash.slice(9)));
 else if (location.hash.startsWith("#model/")) openModel(decodeURIComponent(location.hash.slice(7)));
 else if (location.hash === "#cost-report") reportPage();
+else if (location.hash === "#query-reports") savedReportsPage();
+else if (location.hash.startsWith("#query-report/")) savedReport(decodeURIComponent(location.hash.slice(14)));
 else if (location.hash === "#docs") docsPage();
 else if (location.hash === "#refresh") { setPage("refresh"); detailKind = "refresh"; const my = ++viewSeq; catalogReady.then(() => { if (my === viewSeq) refreshPage(); }); }
 else { search(); if (location.hash.length > 1) open(decodeURIComponent(location.hash.slice(1))); }

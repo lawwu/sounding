@@ -503,3 +503,34 @@ test('resume shows saved scope, warns about samples and submits only saved setti
   assert.equal(button.hidden, true);
   h.resolve('/api/refresh', {status:'idle'});
 });
+
+test('an incomplete cost report cannot claim zero even with an empty response', () => {
+  const h = harness();
+  const report = {job_count:0,billed_bytes:0,usd_on_demand:0,complete:true};
+  h.context.report = report;
+  assert.match(h.run('costSummary(report)'), /0 B billed · \$0/);
+  for (const partial of [{unreachable:['europe-west5']}, {truncated:true}, {missing_billed_jobs:5}, {complete:false}]) {
+    h.context.report = {...report, ...partial};
+    const html = h.run('costSummary(report)');
+    assert.match(html, /Window total unknown/);
+    assert.doesNotMatch(html, /receipt|\$0|0 B billed/);
+    if (partial.unreachable) assert.match(html, /europe-west5/);
+  }
+  h.context.report = {job_count:3,known_billed_bytes:120,known_billed_jobs:2,complete:false,missing_billed_jobs:1};
+  assert.match(h.run('costSummary(report)'), /Known subtotal · 120 B/);
+  assert.equal(h.run('rankedMetric({unknown_billed:1,executions:1,known_billed_bytes:0},"bytes")'), 'Unknown');
+});
+
+test('a failed saved scan shows its receipt and errors, and late responses stay on their own page', async () => {
+  const h = harness();
+  const report = {status:'failed', error:'<script>failed</script>', receipt:{requested_job_id:'pending-id', submission:'unknown'}};
+  const request = h.run('savedReport("early")');
+  const latest = h.run('savedReport("latest")');
+  h.resolve('/api/query-report?report_id=latest', report); await latest;
+  h.resolve('/api/query-report?report_id=early', {error:'late'}, false); await request;
+  const html = h.element('#detail').innerHTML;
+  assert.match(html, /pending-id/);
+  assert.match(html, /&lt;script&gt;failed/);
+  assert.doesNotMatch(html, /<script>|late/);
+  assert.equal(h.pending.filter(p => p.options.method === 'POST').length, 0);
+});
