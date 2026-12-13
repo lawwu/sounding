@@ -92,6 +92,9 @@ def test_browse_refresh_and_history_tools(monkeypatch, seed):
         await app.call_tool('refresh_metadata', {'projects':['p','q']})
         assert 'idle' in str(await app.call_tool('refresh_status', {}))
         assert 'p.d.t' in str(await app.call_tool('search_catalog', {'dataset':'p.d'}))
+        routines = await app.call_tool("search_routines", {"q": "missing"})
+        assert isinstance(routines, CallToolResult) and routines.content[0].type == "text"
+        assert json.loads(routines.content[0].text)["coverage"] == {"unknown": 1}
     asyncio.run(check())
     assert started == [(None,['p','q'])]
 

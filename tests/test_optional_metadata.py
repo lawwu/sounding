@@ -160,12 +160,18 @@ def test_failed_recommender_refresh_preserves_last_good_data(monkeypatch):
     assert c._http.get.call_count == 4
 
 
-def test_refresh_remembers_empty_project(monkeypatch):
-    monkeypatch.setattr(bq, "project_datasets", lambda p: {"datasets": [], "unreachable": [], "receipt": {}})
-    assert refresh.Job(projects=["empty"]).run()["status"] == "complete"
+@pytest.mark.parametrize("denied", [False, True])
+def test_refresh_remembers_empty_project_without_claiming_complete_coverage(monkeypatch, denied):
+    discovered = ["empty.d"] if denied else []
+    monkeypatch.setattr(bq, "project_datasets", lambda p: {"datasets": discovered, "unreachable": [], "receipt": {}})
+    c = fake_client(monkeypatch)
+    c.get_dataset.side_effect = Forbidden("denied")
+    assert refresh.Job(projects=["empty"]).run()["status"] == ("failed" if denied else "complete")
     with catalog.connect() as con:
         project = catalog.browse(con)["projects"][0]
+        assert not catalog.stats(con)["routines_complete"]
     assert project["project"] == "empty" and project["datasets"] == []
+    assert not project["routines_complete"] and not project["models_complete"]
 
 
 @pytest.mark.parametrize("failure", ["conversion", "save", "disk"])

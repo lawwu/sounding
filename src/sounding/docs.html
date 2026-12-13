@@ -100,7 +100,7 @@ sounding query-report REPORT_ID</pre>
 }</pre>
     <div class="scroll"><table><thead><tr><th>Tools</th><th>Behavior</th></tr></thead><tbody>
       <tr><td><code>browse_catalog</code>, <code>search_catalog</code>, <code>describe_table</code>, <code>describe_dataset</code></td><td>Local project/dataset hierarchy, scoped search and metadata. Search accepts project/dataset filters and returns items + next_offset.</td></tr>
-      <tr><td><code>search_routines</code>, <code>describe_routine</code></td><td>Local functions, procedures, signatures and definitions.</td></tr>
+      <tr><td><code>search_routines</code>, <code>describe_routine</code></td><td>Local functions, procedures, signatures and definitions. Search counts datasets by routine import status in <code>coverage</code>, even with no matches.</td></tr>
       <tr><td><code>describe_model</code>, <code>project_recommendations</code></td><td>Local model metadata and cached recommendations/insights with coverage.</td></tr>
       <tr><td><code>refresh_metadata</code>, <code>refresh_status</code></td><td>Start a background refresh with datasets and/or projects, then poll the catalog's latest status. Free metadata calls.</td></tr>
       <tr><td><code>saved_preview_rows</code></td><td>Explicitly read 1–10 saved rows locally. No Google calls.</td></tr>

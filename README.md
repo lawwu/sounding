@@ -536,8 +536,12 @@ per table; `matched_column_count` retains the full count. Search descriptions ar
 excerpts; `describe_table` returns the full schema and descriptions. Paging reflects
 the latest catalog at each request, so a concurrent harvest can change page contents.
 Optional `project` and `dataset` parameters scope search by exact identity.
-`search_routines` pages the same way and returns 1000-character body excerpts;
+`search_routines` pages the same way and returns 1000-character body excerpts.
+Its `coverage` map counts the latest datasets by routine status, including
+`harvested`, `denied`, `not_requested` and `unknown`, even when there are no matches.
+The CLI `routines` command prints coverage gaps to stderr.
 `describe_routine` returns the whole body, and `describe_dataset` lists signatures only.
+
 **MCP compatibility change.** `describe_table` and `load_table_metadata` omit
 `preview_rows` even if a sample was saved. They report `preview_status`,
 `preview_sampled_at` and `preview_row_count`. Use `saved_preview_rows(table, n=5)`

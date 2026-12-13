@@ -642,7 +642,8 @@ def browse(con) -> dict:
         node["models"] += r[8]
     for node in projects.values():
         for kind in ("routines", "models"):
-            node[kind + "_complete"] = all(d[kind + "_status"] == "harvested" for d in node["datasets"])
+            node[kind + "_complete"] = bool(node["datasets"]) and all(
+                d[kind + "_status"] == "harvested" for d in node["datasets"])
     return {"projects": [projects[key] for key in sorted(projects)]}
 
 
@@ -658,7 +659,8 @@ def stats(con) -> dict:
     """).fetchone()
     known = r[2] if r[1] else 0
     return {"datasets": r[0], "tables": r[1], "bytes": None if r[5] else known, "known_bytes": known,
-            "unknown_size_tables": r[5], "harvested_at": _iso(r[3]), "routines": r[4], "routines_complete": r[6]}
+            "unknown_size_tables": r[5], "harvested_at": _iso(r[3]), "routines": r[4],
+            "routines_complete": bool(r[0]) and r[6]}
 
 
 def _notes(t: dict, columns: list[dict]) -> list[str]:
@@ -885,13 +887,17 @@ def search_routines(con, q: str = "", limit: int = 50, offset: int = 0) -> dict:
     q = text(q, "q", empty=True).strip()
     integer(limit, "limit", 1, SEARCH_LIMIT)
     integer(offset, "offset", 0, 1_000_000)
-    rows = con.execute(f"""
-        WITH latest AS (SELECT dataset, max(snapshot_id) AS snapshot_id FROM snapshots GROUP BY dataset)
+    coverage = con.execute(LATEST + """
+        SELECT coalesce(routines_status, 'unknown'), count(*)
+        FROM latest LEFT JOIN datasets USING (dataset, snapshot_id)
+        GROUP BY 1 ORDER BY 1
+    """).fetchall()
+    rows = con.execute(LATEST + f"""
         SELECT {ROUTINE_COLUMNS} FROM routines JOIN latest USING (dataset, snapshot_id)
         WHERE $q = '' OR contains(lower(fqn), lower($q)) OR contains(lower(description), lower($q))
               OR contains(lower(definition), lower($q))
         ORDER BY fqn LIMIT $limit OFFSET $offset
     """, {"q": q, "limit": limit + 1, "offset": offset}).fetchall()
     # Definitions are excerpts here; describe_routine returns the whole body.
-    return {"items": [_routine(r, definition_chars=1000) for r in rows[:limit]],
+    return {"items": [_routine(r, definition_chars=1000) for r in rows[:limit]], "coverage": dict(coverage),
             "next_offset": offset + limit if len(rows) > limit else None}

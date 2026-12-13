@@ -129,8 +129,8 @@ def create_server() -> MCPServer:
             return catalog.recommendations(con, project)
 
     @app.tool(description="Literal substring search of harvested functions and procedures by name, "
-              "description or body. Local only; never calls BigQuery. Bodies are 1000-character "
-              "excerpts; use describe_routine for the whole definition.")
+              "description or body. Local only. The coverage map counts datasets by routine import "
+              "status even with no matches. Use describe_routine for the full body beyond the 1000-character excerpt.")
     @tool_errors
     def search_routines(q: Annotated[str, Field(max_length=2048)] = "",
                         limit: Annotated[int, Field(ge=1, le=100)] = 50,

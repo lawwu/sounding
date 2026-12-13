@@ -218,6 +218,13 @@ def _main() -> None:
         while offset is not None:
             with catalog.connect() as con:
                 page = catalog.search_routines(con, a.q, offset=offset)
+            if offset == 0:
+                if not page["coverage"]:
+                    print("No saved datasets to search for routines.", file=sys.stderr)
+                for status, count in page["coverage"].items():
+                    if status != "harvested":
+                        print(f"Routine coverage {status.replace('_', ' ')} for {count} dataset{'' if count == 1 else 's'}.",
+                              file=sys.stderr)
             for r in page["items"]:
                 returns = f" -> {r['returns']}" if r["returns"] else ""
                 print(f"{r['type'] or '':<22} {r['routine']}{r['signature']}{returns}")

@@ -332,3 +332,14 @@ def test_optional_metadata_coverage_distinguishes_unknown_from_empty():
         assert complete["routines_complete"] and complete["models_complete"]
         assert [d["routines_status"] for d in partial["datasets"]] == ["denied", "not_requested"]
         assert not catalog.stats(con)["routines_complete"]
+
+
+def test_routine_search_includes_latest_coverage_even_without_matches():
+    catalog.save_snapshot("p.legacy", [], [])
+    for ds, status in [("p.empty", "denied"), ("p.empty", "harvested"), ("p.inventory", "not_requested"),
+                       ("p.denied", "denied"), ("p.restricted", "denied")]:
+        catalog.save_snapshot(ds, [], [], {"dataset": ds, "routines_status": status})
+    with catalog.connect() as con:
+        page = catalog.search_routines(con, "missing")
+        assert not page["items"] and page["next_offset"] is None
+        assert page["coverage"] == {"unknown": 1, "harvested": 1, "not_requested": 1, "denied": 2}
