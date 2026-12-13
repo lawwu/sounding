@@ -262,3 +262,28 @@ def test_scoped_search_combines_exact_identity_text_and_pagination(seed):
         assert catalog.search(con, project="p' OR 1=1 --")['items'] == []
         with pytest.raises(ValueError):
             catalog.search(con, dataset=None)  # ty: ignore[invalid-argument-type] -- exercise runtime validation
+
+
+def test_export_refuses_missing_or_reused_table_identity(seed):
+    seed()
+    with catalog.connect() as con:
+        key, = catalog.export_keys(con)
+        for changed in [key._replace(table_snapshot_id=999), key._replace(fqn="other.d.t"),
+                        key._replace(harvested_at=key.harvested_at + dt.timedelta(days=1))]:
+            with pytest.raises(CatalogVersionError, match="partial export"):
+                catalog.export_tables(con, [changed])
+
+
+def test_page_formatting_happens_outside_lock_without_decoding_saved_data(seed, monkeypatch):
+    seed([table_row("p.d.a", preview_rows=[{"v": "private"}]), table_row("p.d.b")],
+         [column_row("shared", "p.d.a", scan_bytes=45), column_row("shared", "p.d.b")])
+    with catalog.connect() as con:
+        expected = [{k: v for k, v in catalog.describe(con, name).items()
+                     if not k.startswith("preview_") and k != "recommendations"} for name in ("p.d.a", "p.d.b")]
+        decoded = []
+        decode = catalog._decode
+        monkeypatch.setattr(catalog, "_decode", lambda key, value: decoded.append(key) or decode(key, value))
+        page = catalog.export_tables(con, catalog.export_keys(con))
+        assert not decoded
+    assert list(page) == expected
+    assert "preview_rows" not in decoded

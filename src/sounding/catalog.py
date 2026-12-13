@@ -12,9 +12,10 @@ import hashlib
 import os
 import sys
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+from typing import NamedTuple
 
 import duckdb
 import pyarrow as pa
@@ -628,70 +629,100 @@ def _notes(t: dict, columns: list[dict]) -> list[str]:
 
 
 def describe(con, fqn: str) -> dict:
-    out = _describe(con, fqn)
-    if out.get("preview_status") == "pending" and not _sampling_active(out["snapshot_id"]):
-        out.update(preview_status="unavailable", preview_message="Sample import was interrupted. Try loading it again.")
-    out["recommendations"] = recommendations(con, out["dataset"].rsplit(".", 1)[0], table=fqn)
-    out["source"] = "catalog (tables.get, free)"
-    return out
-
-
-EXPORT_DROP = {"preview_rows", "preview_status", "preview_message", "preview_sampled_at"}  # sample rows are data, not metadata
-EXPORT_PAGE = 200  # tables read per catalog lock, so a long export does not hold other local operations off
-
-
-def export_names(con, q: str = "", *, project: str = "", dataset: str = "") -> list[str]:
-    """Every table of the latest snapshots whose name contains `q`, in name order: all of them, not a page."""
-    q = text(q, "q", empty=True).strip()
-    text(project, "project", empty=True)
-    text(dataset, "dataset", empty=True)
-    return [r[0] for r in con.execute(LATEST + """
-        SELECT fqn FROM current_tables t
-        WHERE ($q = '' OR contains(lower(t.fqn), lower($q)))
-          AND ($project = '' OR regexp_replace(t.dataset, '[.][^.]+$', '') = $project)
-          AND ($dataset = '' OR t.dataset = $dataset)
-        ORDER BY fqn""", {"q": q, "project": project, "dataset": dataset}).fetchall()]
-
-
-def export_tables(con, names: list[str]) -> list[dict]:
-    """These tables as `describe` reports them, without sample rows and recommendations. One that is no longer in
-    the latest snapshot is left out."""
-    out = []
-    for fqn in names:
-        try:
-            table = _describe(con, fqn)
-        except MissingTable:
-            continue
-        out.append({k: v for k, v in table.items() if k not in EXPORT_DROP} | {"source": "catalog (tables.get, free)"})
-    return out
-
-
-def _describe(con, fqn: str) -> dict:
     text(fqn, "table")
-    cur = con.execute(LATEST + " SELECT * FROM current_tables WHERE fqn = ?", [fqn])
+    cur = con.execute(LATEST + """ SELECT t.*, s.taken_at AS harvested_at
+        FROM current_tables t JOIN snapshots s USING (snapshot_id) WHERE t.fqn = ?""", [fqn])
     row = cur.fetchone()
     if row is None:
         raise MissingTable("Table is not in the latest catalog snapshot; harvest its dataset first.")
-    out = {k: _decode(k, v) for k, v in zip([d[0] for d in cur.description], row)}
-    out.pop("table_snapshot_id", None)
-    out.pop("column_schema_id", None)
+    record = dict(zip([d[0] for d in cur.description], row))
+    if record.get("schema_hash") is not None:
+        stored = con.execute("SELECT schema FROM schemas WHERE schema_hash=?", [record["schema_hash"]]).fetchone()
+        if stored is not None:
+            record["saved_schema"] = stored[0]
+    record["fields"] = con.execute("""SELECT path, type, mode, description, scan_bytes, policy_tags
+        FROM columns WHERE snapshot_id=? AND fqn=? ORDER BY rowid""", [record["snapshot_id"], fqn]).fetchall()
+    out = _format_table(record)
+    if out.get("preview_status") == "pending" and not _sampling_active(out["snapshot_id"]):
+        out.update(preview_status="unavailable", preview_message="Sample import was interrupted. Try loading it again.")
+    out["recommendations"] = recommendations(con, out["dataset"].rsplit(".", 1)[0], table=fqn)
+    return out
+
+
+EXPORT_PAGE = 200  # tables per catalog lock, with formatting and printing outside it
+
+
+class ExportKey(NamedTuple):
+    table_snapshot_id: int
+    snapshot_id: int
+    fqn: str
+    harvested_at: dt.datetime
+
+
+def export_keys(con, q: str = "", *, project: str = "", dataset: str = "") -> list[ExportKey]:
+    """Pin ordered table identities once. A later refresh can change the latest snapshots."""
+    q = text(q, "q", empty=True).strip()
+    text(project, "project", empty=True)
+    text(dataset, "dataset", empty=True)
+    return [ExportKey(*r) for r in con.execute(LATEST + """
+        SELECT t.table_snapshot_id, t.snapshot_id, t.fqn, s.taken_at
+        FROM current_tables t JOIN snapshots s USING (snapshot_id)
+        WHERE ($q = '' OR contains(lower(t.fqn), lower($q)))
+          AND ($project = '' OR regexp_replace(t.dataset, '[.][^.]+$', '') = $project)
+          AND ($dataset = '' OR t.dataset = $dataset)
+        ORDER BY t.fqn""", {"q": q, "project": project, "dataset": dataset}).fetchall()]
+
+
+def export_tables(con, keys: Sequence[ExportKey]) -> Iterator[dict]:
+    """Fetch one pinned page now and decode it after the caller releases the lock."""
+    if not keys:
+        return iter(())
+    ids = [key.table_snapshot_id for key in keys]
+    cur = con.execute("""
+        SELECT t.* EXCLUDE (preview_rows, preview_status, preview_message, preview_sampled_at),
+               s.taken_at AS harvested_at, sc.schema AS saved_schema
+        FROM tables t JOIN snapshots s USING (snapshot_id)
+        LEFT JOIN schemas sc USING (schema_hash)
+        WHERE t.table_snapshot_id IN (SELECT unnest(?)) ORDER BY t.fqn""", [ids])
+    fields = [d[0] for d in cur.description]
+    records = [dict(zip(fields, row)) for row in cur.fetchall()]
+    actual = [ExportKey(r["table_snapshot_id"], r["snapshot_id"], r["fqn"], r["harvested_at"]) for r in records]
+    if actual != list(keys):
+        raise CatalogVersionError("A selected table snapshot is missing or has changed. Discard the partial export and retry.")
+    columns = {key: [] for key in ids}
+    rows = con.execute("""
+        SELECT t.table_snapshot_id, d.path, d.type, d.mode, d.description, m.scan_bytes, d.policy_tags
+        FROM tables t JOIN column_definitions d USING (column_schema_id)
+        LEFT JOIN column_measurements m ON m.table_snapshot_id=t.table_snapshot_id AND m.path=d.path
+        WHERE t.table_snapshot_id IN (SELECT unnest(?))
+        ORDER BY t.table_snapshot_id, d.ordinal""", [ids]).fetchall()
+    for row in rows:
+        columns[row[0]].append(row[1:])
+    for r in records:
+        r["fields"] = columns[r["table_snapshot_id"]]
+    return (_format_table(record) for record in records)
+
+
+def _format_table(record: dict) -> dict:
+    cols = record.pop("fields")
+    stored = record.pop("saved_schema", None)
+    taken = record.pop("harvested_at")
+    record.pop("table_snapshot_id", None)
+    record.pop("column_schema_id", None)
+    out = {k: _decode(k, v) for k, v in record.items()}
     if out.get("metadata_level") is None:
         out.pop("metadata_level", None)
     resource = out.pop("resource", None) or {}
     schema_hash = out.pop("schema_hash", None)
     if schema_hash is not None:
-        stored = con.execute("SELECT schema FROM schemas WHERE schema_hash=?", [schema_hash]).fetchone()
         if stored is None:
             raise CatalogVersionError("Catalog schema reference is missing; the catalog may be damaged.")
-        resource["schema"] = json.loads(stored[0])
+        resource["schema"] = json.loads(stored)
     kind, _, field = (out["partitioning"] or "").partition(":")
     out["partition"] = ({"kind": kind, "field": field, "ingestion_time": field == "_PARTITIONTIME",
                          "range": (resource.get("rangePartitioning") or {}).get("range")}
                         if kind else None)
     names = ["path", "type", "mode", "description", "scan_bytes", "policy_tags"]
-    cols = con.execute(
-        f"SELECT {', '.join(names)} FROM columns WHERE snapshot_id = ? AND fqn = ? ORDER BY rowid",
-        [out["snapshot_id"], fqn]).fetchall()
     out["columns"] = [dict(zip(names, c)) for c in cols]
     schema_fields = {}
     def collect_fields(fields, prefix=""):
@@ -711,8 +742,8 @@ def _describe(con, fqn: str) -> dict:
         column["metadata"] = schema_fields.get(path)  # None for snapshots predating full schema retention.
     out["full_scan_usd"] = full_scan_usd(out["type"], out["num_bytes"])
     out["notes"] = _notes(out, out["columns"])
-    taken = con.execute("SELECT taken_at FROM snapshots WHERE snapshot_id = ?", [out["snapshot_id"]]).fetchone()
-    out["harvested_at"] = _iso(taken[0]) if taken else None  # when the numbers were read from BigQuery
+    out["harvested_at"] = _iso(taken)
+    out["source"] = "catalog (tables.get, free)"
     return out
 
 

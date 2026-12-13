@@ -186,13 +186,15 @@ def _main() -> None:
         print(json.dumps(result, indent=2))
     elif a.cmd == "export":
         with catalog.connect() as con:
-            names = catalog.export_names(con, a.q, project=a.project, dataset=a.dataset)
-        for start in range(0, len(names), catalog.EXPORT_PAGE):
+            keys = catalog.export_keys(con, a.q, project=a.project, dataset=a.dataset)
+        emitted = 0
+        for start in range(0, len(keys), catalog.EXPORT_PAGE):
             with catalog.connect() as con:
-                tables = catalog.export_tables(con, names[start:start + catalog.EXPORT_PAGE])
+                tables = catalog.export_tables(con, keys[start:start + catalog.EXPORT_PAGE])
             for table in tables:
                 print(json.dumps(table, separators=(",", ":")))
-        print(f"{len(names)} table{'' if len(names) == 1 else 's'}", file=sys.stderr)
+                emitted += 1
+        print(f"{emitted} table{'' if emitted == 1 else 's'}", file=sys.stderr)
     elif a.cmd == "dataset":
         with catalog.connect() as con:
             print(json.dumps(catalog.describe_dataset(con, a.dataset), indent=2))

@@ -216,3 +216,31 @@ def test_scan_rejection_returns_failure_json_and_preview_receipt(monkeypatch, ca
     report = json.loads(out.out)
     assert report["status"] == "failed" and report["preview_receipt"]["free"]
     assert "private denial" not in out.out and c.query.call_count == 2
+
+
+def test_export_retains_selected_snapshots_across_refresh(seed, monkeypatch, capsys):
+    from contextlib import contextmanager
+    from sounding import catalog
+    from conftest import column_row
+    first = seed([table_row("p.d." + name) for name in "abc"],
+                 [column_row("original", "p.d." + name) for name in "abc"])
+    monkeypatch.setattr(catalog, "EXPORT_PAGE", 1)
+    original = catalog.connect
+    reads = 0
+
+    @contextmanager
+    def interleave(**kwargs):
+        nonlocal reads
+        with original(**kwargs) as db:
+            yield db
+        if not kwargs.get("write"):
+            reads += 1
+            if reads == 2:
+                seed([table_row("p.d." + name) for name in "abz"], [])
+
+    monkeypatch.setattr(catalog, "connect", interleave)
+    code, out = run(monkeypatch, capsys, "export")
+    tables = [json.loads(line) for line in out.out.splitlines()]
+    assert code == 0 and out.err.strip() == f"{len(tables)} tables"
+    assert [t["fqn"] for t in tables] == ["p.d.a", "p.d.b", "p.d.c"]
+    assert all(t["snapshot_id"] == first and t["columns"][0]["path"] == "original" for t in tables)
