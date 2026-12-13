@@ -109,6 +109,11 @@ def _main() -> None:
     opportunities.add_argument("--max-bytes-billed", type=int, default=workload.DEFAULT_MAX_BYTES,
                                help="metadata scan byte cap: default 100 MiB, maximum 1 GiB")
     opportunities.add_argument("--allow-billed", action="store_true", help="execute the capped metadata scan and save the report")
+    reports = sub.add_parser("query-reports", help="list saved workload scans, newest first, without calling BigQuery")
+    reports.add_argument("--project", default="")
+    reports.add_argument("--location", default="")
+    reports.add_argument("--scope", choices=["user", "project"], default="")
+    reports.add_argument("--offset", type=int, default=0)
     sub.add_parser("query-report", help="read a saved query opportunity report without calling BigQuery").add_argument("report_id", nargs="?")
     inspect = sub.add_parser("inspect-job", help="inspect query execution details using free jobs.get")
     inspect.add_argument("job_id")
@@ -242,6 +247,10 @@ def _main() -> None:
         print(json.dumps(result, indent=2))
         if result["status"] in ("blocked", "failed"):
             raise SystemExit(2)
+    elif a.cmd == "query-reports":
+        with catalog.connect() as con:
+            page = catalog.workload_reports(con, offset=a.offset, project=a.project, location=a.location, scope=a.scope)
+        print(json.dumps(page, indent=2))
     elif a.cmd == "query-report":
         with catalog.connect() as con:
             print(json.dumps(catalog.workload_report(con, a.report_id), indent=2))

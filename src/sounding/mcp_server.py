@@ -211,6 +211,16 @@ def create_server() -> MCPServer:
             rank_by=rank_by, limit=limit, max_bytes_billed=max_bytes_billed,
             min_billed_bytes=min_billed_bytes, min_slot_ms=min_slot_ms, allow_billed=allow_billed)
 
+    @app.tool(description="List saved workload scan attempts by project, location and identity scope, newest first. "
+              "Local only. Use query_opportunity_report with a returned report_id for details.")
+    @tool_errors
+    def list_query_opportunity_reports(project: Annotated[str, Field(max_length=256)] = "",
+                                       location: Annotated[str, Field(max_length=256)] = "",
+                                       scope: Annotated[str, Field(pattern="^(user|project|)$")] = "",
+                                       offset: Annotated[int, Field(ge=0, le=1_000_000)] = 0) -> dict:
+        with catalog.connect() as con:
+            return catalog.workload_reports(con, offset=offset, project=project, location=location, scope=scope)
+
     @app.tool(description="Read a saved query opportunity report by report_id, or the latest report "
               "across all projects/scopes when omitted. Local only; never refreshes or calls BigQuery. "
               "Check project, location, scope, since/until and saved_at before using historical results.")

@@ -474,12 +474,43 @@ def save_sample(fqn, snapshot_id, sample, *, pending_only=False):
 
 
 def save_workload_report(report: dict) -> dict:
-    """Store a completed bounded scan, including its billing receipt, in one insert."""
+    """Store a bounded scan attempt, including its billing receipt, in one insert."""
     saved = report | {"report_id": uuid.uuid4().hex, "saved_at": dt.datetime.now(dt.UTC).isoformat()}
     with connect(write=True) as con:
         con.execute("INSERT INTO workload_reports VALUES (?, ?, ?)",
                     [saved["report_id"], saved["saved_at"], json.dumps(saved)])
     return saved
+
+
+def workload_reports(con, limit: int = 20, offset: int = 0, *, project: str = "",
+                     location: str = "", scope: str = "") -> dict:
+    """List saved attempts, newest first. Keep full receipts and jobs out of the index."""
+    integer(limit, "limit", 1, 100)
+    integer(offset, "offset", 0, 1_000_000)
+    text(project, "project", 256, empty=True)
+    text(location, "location", 256, empty=True)
+    text(scope, "scope", 32, empty=True)
+    cur = con.execute("""WITH summaries AS (
+            SELECT report_id, saved_at, report->>'project' AS project, report->>'job_project' AS job_project,
+                   report->>'location' AS location, report->>'scope' AS scope, report->>'status' AS status,
+                   report->>'since' AS since, report->>'until' AS until_time
+            FROM workload_reports
+        )
+        SELECT * FROM summaries
+        WHERE ($project = '' OR project = $project)
+          AND ($location = '' OR lower(location) = lower($location))
+          AND ($scope = '' OR scope = $scope)
+        ORDER BY saved_at DESC, report_id DESC LIMIT $limit OFFSET $offset""",
+        {"project": project, "location": location, "scope": scope, "limit": limit + 1, "offset": offset})
+    fields = [d[0] for d in cur.description]
+    rows = cur.fetchall()
+    items = []
+    for row in rows[:limit]:
+        item = dict(zip(fields, row))
+        item["saved_at"] = _iso(item["saved_at"])
+        item["until"] = item.pop("until_time")
+        items.append(item)
+    return {"items": items, "next_offset": offset + limit if len(rows) > limit else None}
 
 
 def workload_report(con, report_id: str | None = None) -> dict:
@@ -490,7 +521,7 @@ def workload_report(con, report_id: str | None = None) -> dict:
     else:
         row = con.execute("SELECT report FROM workload_reports ORDER BY saved_at DESC, report_id DESC LIMIT 1").fetchone()
     if row is None:
-        raise MissingTable("No saved query opportunity report found. Run query-opportunities with --allow-billed first.")
+        raise MissingTable("No saved query opportunity report found. Check the report ID and catalog.")
     return json.loads(row[0])
 
 

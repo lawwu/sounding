@@ -269,3 +269,22 @@ def test_failed_preview_never_submits_or_loses_cli_json(monkeypatch):
     assert result["status"] == "failed" and result["receipt"] is None
     assert "private" not in str(result) and c.query.call_count == 1
     c.close.assert_called_once()
+
+
+def test_saved_report_index_is_paginated_filtered_and_lightweight():
+    details = {"project": "analytics", "job_project": "billed", "location": "EU",
+               "scope": "user", "status": "complete", "sql": "private", "receipt": {"job_id": "scan"}}
+    first = catalog.save_workload_report(details)
+    catalog.save_workload_report(details | {"project": "other"})
+    last = catalog.save_workload_report(details | {"status": "failed"})
+    with catalog.connect() as con:
+        page = catalog.workload_reports(con, project="analytics", location="eu", scope="user", limit=1)
+        assert page["next_offset"] == 1
+        assert page["items"][0]["status"] == "failed" and page["items"][0]["report_id"] == last["report_id"]
+        assert "private" not in str(page) and "receipt" not in str(page)
+        rest = catalog.workload_reports(con, project="analytics", offset=page["next_offset"])
+        assert rest["next_offset"] is None and rest["items"][0]["report_id"] == first["report_id"]
+        assert rest["items"][0]["saved_at"] == first["saved_at"]
+        assert not catalog.workload_reports(con, scope="project")["items"]
+        with pytest.raises(SoundingError):
+            catalog.workload_reports(con, offset=-1)

@@ -121,14 +121,25 @@ class Handler(BaseHTTPRequestHandler):
                 with catalog.connect() as con:
                     result = catalog.recommendations(con, q.get("project", ""))
                 return self._json(result)
-            if u.path == "/api/search":
+            if u.path == "/api/query-report":
+                with catalog.connect() as con:
+                    result = catalog.workload_report(con, q.get("report_id", ""))
+                # The catalog retains the fixed monitoring query. The report UI
+                # only needs the evidence and receipts.
+                result.pop("sql", None)
+                return self._json(result)
+            if u.path in ("/api/search", "/api/query-reports"):
                 try:
                     offset = int(q.get("offset", "0"))
                 except ValueError as error:
                     raise SoundingError("offset must be an integer.") from error
                 with catalog.connect() as con:
-                    result = catalog.search(con, q.get("q", ""), limit=catalog.SEARCH_LIMIT, offset=offset,
-                                            project=q.get("project", ""), dataset=q.get("dataset", ""))
+                    if u.path == "/api/search":
+                        result = catalog.search(con, q.get("q", ""), limit=catalog.SEARCH_LIMIT, offset=offset,
+                                                project=q.get("project", ""), dataset=q.get("dataset", ""))
+                    else:
+                        result = catalog.workload_reports(con, offset=offset, project=q.get("project", ""),
+                                                          location=q.get("location", ""), scope=q.get("scope", ""))
                 return self._json(result)
             if u.path == "/api/table":
                 with catalog.connect() as con:

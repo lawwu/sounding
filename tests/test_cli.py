@@ -250,3 +250,12 @@ def test_show_reports_name_only_scope_even_on_a_miss(seed, monkeypatch, capsys):
     seed([table_row(metadata_level="inventory")], [])
     code, out = run(monkeypatch, capsys, "show", "not-found")
     assert code == 0 and not out.out and "1 table(s) searched by name only" in out.err
+
+
+def test_saved_query_reports_are_listed_locally(monkeypatch, capsys):
+    from sounding import catalog
+    saved = catalog.save_workload_report({"project": "p", "location": "EU", "scope": "project"})
+    code, out = run(monkeypatch, capsys, "query-reports", "--project", "p", "--scope", "project")
+    assert code == 0 and json.loads(out.out)["items"][0]["report_id"] == saved["report_id"]
+    code, out = run(monkeypatch, capsys, "query-reports", "--location", "US")
+    assert code == 0 and not json.loads(out.out)["items"]

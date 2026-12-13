@@ -187,3 +187,21 @@ def test_inventory_refresh_and_hydration_routes(server, monkeypatch):
     monkeypatch.setattr(bq,'load_table_metadata',lambda fqn: {'fqn':fqn,'metadata_level':'full'})
     status,_,body=request(server,'/api/load-metadata','POST',json.dumps({'fqn':'p.d.t'}))
     assert status == 200 and json.loads(body)['metadata_level'] == 'full'
+
+
+def test_saved_report_endpoints_are_local_authorized_and_exact(server):
+    saved = catalog.save_workload_report({"project": "p", "location": "US", "scope": "user",
+        "status": "complete", "sql": "fixed monitoring query", "receipt": {"job_id": "scan-1"},
+        "opportunities": [{"sample_jobs": [{"job_id": "expensive"}]}]})
+    url = "/api/query-report?report_id=" + saved["report_id"]
+    assert request(server, url, authorized=False)[0] == 403
+    assert request(server, "/api/query-reports", authorized=False)[0] == 403
+    assert request(server, "/api/query-report")[0] == 400
+    assert request(server, "/api/query-report?report_id=unknown")[0] == 404
+    assert request(server, "/api/query-reports?offset=-1")[0] == 400
+    assert request(server, "/api/query-reports?offset=abc")[0] == 400
+    summary = json.loads(request(server, "/api/query-reports?project=p&location=us&scope=user")[2])
+    assert summary["items"][0]["report_id"] == saved["report_id"] and "expensive" not in str(summary)
+    report = json.loads(request(server, url)[2])
+    assert "sql" not in report and report["receipt"] == saved["receipt"]
+    assert report["opportunities"] == saved["opportunities"]

@@ -51,6 +51,8 @@ def test_monitoring_tools_forward_opt_in_and_read_saved_results(monkeypatch):
         app = create_server()
         await app.call_tool("query_opportunities", {"location": "US"})
         await app.call_tool("query_opportunities", {"location": "EU", "allow_billed": True, "rank_by": "slot_ms"})
+        reports = await app.call_tool("list_query_opportunity_reports", {"project": "saved-project"})
+        assert saved["report_id"] in str(reports)
         result = await app.call_tool("query_opportunity_report", {"report_id": saved["report_id"]})
         assert "saved-project" in str(result)
         with pytest.raises(ToolError):
