@@ -123,8 +123,32 @@ def test_narrow_screen_contains_wide_schema(page):
     assert page.locator(".schema-scroll").evaluate("e => e.scrollWidth > e.clientWidth")
     assert page.locator("#sql").bounding_box()["width"] <= 390
     assert page.locator("#results").is_hidden()
+    page.locator("#sql").focus()
+    assert page.locator("#detail").evaluate("e => e.scrollTop > 0")
     page.locator("#mobile-toggle").click()
     assert page.locator("#list .r.sel").is_visible()
+    page.locator("#list .r.sel").click()
+    page.wait_for_function("() => document.activeElement === document.querySelector('#detail h2')")
+    assert page.locator("#detail h2").bounding_box()["y"] < 350
+
+
+def test_mobile_refresh_status_stays_visible_while_exploring(page):
+    page.set_viewport_size({"width": 390, "height": 844})
+    open_orders(page)
+    state = dict(id="external", status="running", phase="harvesting", projects=[], datasets=[],
+                 started_at="2026-12-12T00:00:00Z", progress={"datasets_done": 2, "datasets_total": 4})
+    page.route("**/api/refresh", lambda r: r.fulfill(json=state))
+    page.evaluate("() => pollRefresh()")
+    progress = page.locator("#refresh-banner progress")
+    assert progress.is_visible() and progress.evaluate("e => e.position") == 0.5
+    assert page.locator("#detail h2").bounding_box()["y"] < 350
+    assert page.locator("body").evaluate("e => e.scrollWidth <= e.clientWidth")
+    state.update(status="partial", message="Some datasets could not be read.")
+    page.evaluate("() => pollRefresh()")
+    page.locator("#refresh-banner .status-partial").wait_for()
+    page.locator("#refresh-banner button").click()
+    page.locator("#refresh-progress .err", has_text="Some datasets").wait_for()
+    assert page.locator("#resume-import").is_visible()
 
 
 def test_browser_back_returns_to_previous_selection(page):
@@ -261,6 +285,35 @@ def test_inventory_coverage_even_without_hits_and_no_implicit_hydration(page):
     page.locator("#list .empty", has_text="No tables match").wait_for()
     assert "searched by name only" in page.locator("#count").inner_text()
     assert "known" in page.locator("#stats").inner_text()
+
+
+def test_loading_schema_refreshes_name_only_results_and_catalog_totals(page, monkeypatch):
+    from test_bq import fake_client, remote_table
+    c = fake_client(monkeypatch)
+    c.get_table.side_effect = None
+    c.get_table.return_value = remote_table(tableReference={"projectId": "p", "datasetId": "inventory", "tableId": "t"})
+    link = page.locator('#list [data-fqn="p.inventory.t"]')
+    assert "Name only" in link.inner_text()
+    page.locator("#stats", has_text="2 missing sizes").wait_for()
+    link.click()
+    page.locator("#load-metadata").click()
+    page.locator("#schema-body tr", has_text="id").wait_for()
+    page.wait_for_function("() => !document.querySelector('#count').textContent.includes('name only')")
+    assert "Name only" not in link.inner_text()
+    # The view still has no known size after loading the other table.
+    page.locator("#stats", has_text="1 missing size").wait_for()
+    assert page.locator("#list .r.sel").get_attribute("data-fqn") == "p.inventory.t"
+    c.get_table.assert_called_once_with("p.inventory.t")
+    c.list_rows.assert_not_called()
+
+
+def test_no_saved_project_snapshots_make_no_claim_about_access(page):
+    with catalog.connect(write=True) as db:
+        db.execute("INSERT INTO projects VALUES ('unavailable', current_timestamp)")
+    page.locator("#refresh-catalog").click()
+    page.locator('#tree [data-project="unavailable"]').click()
+    page.locator("#detail .desc", has_text="No dataset snapshots").wait_for()
+    assert "No accessible" not in page.locator("#detail").inner_text()
 
 
 def test_field_description_search_highlights_matching_schema_and_jumps(page):

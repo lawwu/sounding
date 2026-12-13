@@ -168,7 +168,11 @@
     #browser { flex: none; padding: 6px 10px; border-right: 0; border-bottom: 1px solid var(--line); }
     #app-menu { grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 0; margin: 0; border: 0; }
     .menu-item { text-align: center; font-size: 12px; padding: 6px 3px; }
-    #refresh-banner { display: none; }
+    #refresh-banner { display: grid; grid-template-columns: auto minmax(28px, 1fr) auto; align-items: center;
+                      gap: 8px; padding: 4px 0 0; margin-top: 6px; }
+    #refresh-banner progress { min-width: 0; margin: 0; }
+    #refresh-banner .hint, #refresh-banner .err { display: none; }
+    #refresh-banner button { min-height: 32px; }
     main:not(.workspace) #mobile-controls { display: flex; gap: 8px; margin-top: 8px; }
     #mobile-controls button { flex: 1; min-height: 38px; color: var(--accent); }
     main:not(.show-projects) #catalog-browser, main:not(.workspace):not(.show-detail) #detail,
@@ -184,12 +188,19 @@
     textarea, .toolbar input, .toolbar select { font-size: 16px; }
     textarea { min-height: 160px; }
   }
+  @media (max-width: 760px) and (max-height: 480px) {
+    header { padding: 4px 10px; }
+    #stats { display: none; }
+    #q { flex: 1; }
+    #browser { max-height: 40dvh; }
+    main.show-projects #browser { max-height: none; }
+  }
 </style>
 </head>
 <body>
 <header>
   <h1>Sounding<span>BigQuery catalog</span></h1>
-  <input id="q" type="search" aria-label="Search tables, columns and descriptions" placeholder="Search tables, columns, descriptions…  (/ to focus)" autofocus autocomplete="off">
+  <input id="q" type="search" aria-label="Search tables, columns and descriptions" aria-keyshortcuts="/" title="Search tables, columns and descriptions. Press / to focus." placeholder="Search tables and columns…" autofocus autocomplete="off">
   <div id="stats"></div>
 </header>
 <main>
@@ -204,6 +215,7 @@
       <button id="mobile-projects" aria-controls="catalog-browser" aria-expanded="false">Projects &amp; datasets</button>
       <button id="mobile-toggle" aria-controls="results detail">Show details</button>
     </div>
+    <div id="refresh-banner" hidden aria-live="polite"></div>
     <div id="catalog-browser">
     <form id="open-project-form" class="project-entry">
       <label for="project-id">Open a Google Cloud project</label>
@@ -217,7 +229,6 @@
     <div id="tree" aria-live="polite"></div>
     <p id="browser-note" class="hint">Saved metadata, ready to explore.<br>No sign-in needed to browse.</p>
     </div>
-    <div id="refresh-banner" hidden aria-live="polite"></div>
   </nav>
   <section id="results" aria-label="Tables"><div id="scope">All projects</div><div id="count" aria-live="polite"></div><div id="list"></div><button id="more" hidden>Load more</button></section>
   <section id="detail" aria-label="Catalog details"><div class="empty">Loading your catalog…</div></section>

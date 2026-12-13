@@ -346,6 +346,7 @@ function renderTree() {
 }
 
 function selectScope(project = "", dataset = "") {
+  clearTimeout(timer);
   const prior = restoring || (scopeProject === project && scopeDataset === dataset ? place() : null);
   scopeProject = project; scopeDataset = dataset;
   current = null; nextOffset = null; displayed = 0; ++seq;
@@ -353,7 +354,7 @@ function selectScope(project = "", dataset = "") {
   $("#list").textContent = "Loading tables…";
   $("#count").textContent = "";
   $("#scope").textContent = dataset || project || "All projects";
-  $("#q").placeholder = dataset ? "Search this dataset…" : project ? "Search this project…" : "Search tables, columns, descriptions…  (/ to focus)";
+  $("#q").placeholder = dataset ? "Search this dataset…" : project ? "Search this project…" : "Search tables and columns…";
   renderTree();
   search(0, prior);
 }
@@ -391,7 +392,7 @@ function renderOverview() {
   const datasets = p ? p.datasets : [];
   $("#detail").innerHTML = `${crumbs(scopeProject)}<div class="eyebrow">Local catalog · free to browse</div>
     <h2 class="overview-title">${project ? esc(project) : "Explore your catalog"}</h2>
-    <p class="desc">${p ? datasets.length ? `${num(datasets.length)} datasets · ${num(p.tables)} tables · ${coverageLabel("routines", p.routines, p.routines_complete)} · ${coverageLabel("models", p.models, p.models_complete)}. Choose a dataset to explore its tables and settings.` : "No accessible, non-hidden datasets were found during the last project discovery." : project ? "Datasets appear here as their imports finish. Follow progress in the sidebar or Refresh metadata tab." : "Enter a Google Cloud project ID to start importing its datasets, or browse a saved project below."}</p>
+    <p class="desc">${p ? datasets.length ? `${num(datasets.length)} datasets · ${num(p.tables)} tables · ${coverageLabel("routines", p.routines, p.routines_complete)} · ${coverageLabel("models", p.models, p.models_complete)}. Choose a dataset to explore its tables and settings.` : "No dataset snapshots are saved for this project. Check Refresh metadata for exclusions or access errors." : project ? "Datasets appear here as their imports finish. Follow progress in the sidebar or Refresh metadata tab." : "Enter a Google Cloud project ID to start importing its datasets, or browse a saved project below."}</p>
     <div class="toolbar">${p ? `<button class="primary" data-refresh-project="${esc(p.project)}">Refresh this project…</button>` : '<button class="primary" data-page="refresh">Refresh projects or datasets…</button>'}</div>
     <div class="cards">${project ? datasets.map(d => `<button class="catalog-card" data-dataset="${esc(d.dataset)}">
       <strong>${esc(d.dataset_id)}</strong><span class="hint">${num(d.tables)} tables · ${coverageLabel("routines", d.routines, d.routines_status)} · ${coverageLabel("models", d.models, d.models_status)}${d.location ? " · " + esc(d.location) : ""}</span>
@@ -783,7 +784,14 @@ function renderTable(t) {
   };
   if ($("#load-metadata")) $("#load-metadata").onclick = async e => {
     e.target.disabled = true;
-    try { const updated = await api("/api/load-metadata", {fqn:t.fqn}); if (active()) renderTable(updated); }
+    try {
+      const updated = await api("/api/load-metadata", {fqn:t.fqn});
+      if (!active()) return;
+      renderTable(updated);
+      search(0, place());
+      loadStats();
+      loadCatalog();
+    }
     catch (err) { if (active()) { $("#metadata-error").textContent = err.message; e.target.disabled = false; } }
   };
   $("#est").onclick = estimate;
@@ -871,7 +879,7 @@ async function open(fqn, reload = false) {
     const t = await api("/api/table?fqn=" + encodeURIComponent(fqn));
     if (active()) {
       renderTable(t);
-      if (!same) {
+      if (!same || !reload) {
         $("#detail").scrollTop = 0;
         $("#detail h2").focus({preventScroll:true});
       }
