@@ -42,7 +42,38 @@ let appPage = "catalog", refreshState = {status: "idle"};
 const refreshFlow = {submission: "idle", polling: "idle", generation: 0, timer: null, completed: null, imported: ""};
 let selectedProjects = new Set(), selectedDatasets = new Set();
 
+// Browser history contains only navigation state. SQL drafts stay in memory.
+let activeHash = null, restoring = null, scrollTimer;
+let mobilePane = "results", listTop = 0;
+function showPane(pane) {
+  const results = $("#results");
+  if (results.clientHeight) listTop = results.scrollTop;
+  mobilePane = pane;
+  $("main").classList.toggle("show-detail", pane === "detail");
+  $("main").classList.toggle("show-projects", pane === "projects");
+  $("#mobile-projects").setAttribute("aria-expanded", String(pane === "projects"));
+  $("#mobile-projects").textContent = pane === "projects" ? "← Tables" : "Projects & datasets";
+  $("#mobile-toggle").textContent = pane === "detail" ? "← Back to results" : "Show details";
+  if (pane === "results") results.scrollTop = listTop;
+}
+function place() {
+  return {sounding:true, project:scopeProject, dataset:scopeDataset, query:$("#q").value,
+    shown:displayed, top:$("#results").clientHeight ? $("#results").scrollTop : listTop,
+    treeTop:$("#browser").scrollTop, reportFilters, pane:mobilePane};
+}
+function savePlace() {
+  if (restoring || !activeHash || activeHash !== (location.hash || "#")) return;
+  history.replaceState(place(), "", activeHash);
+}
+function visit(hash) {
+  if (restoring) return;
+  if (hash === activeHash) history.replaceState(place(), "", hash);
+  else history.pushState(place(), "", hash);
+  activeHash = hash;
+}
+
 function setPage(page) {
+  savePlace();
   rememberEditor();
   appPage = page;
   $("main").classList.toggle("workspace", page !== "catalog");
@@ -57,7 +88,7 @@ function setPage(page) {
 
 function reportPage() {
   setPage("report"); detailKind = "report"; ++viewSeq; ++renderSeq;
-  history.replaceState(null, "", "#cost-report");
+  visit("#cost-report");
   $("#detail").innerHTML = `<h2 class="overview-title">Cost report</h2><p class="desc">See jobs your Google identity ran in the configured job project, using the free jobs API.</p>
     <div class="toolbar"><label>Time window<select id="report-window"><option value="24">24 hours</option><option value="168">7 days</option><option value="720">30 days</option><option value="4320">180 days</option></select></label><button id="load-report" class="primary">Load cost report</button></div>
     <p class="hint">Uses existing Google credentials. Scan-price equivalents are not your Cloud Billing invoice.</p>
@@ -75,7 +106,7 @@ async function savedReportsPage(filters = reportFilters) {
   reportFilters = filters;
   const {project, location, scope, offset} = filters;
   setPage("report"); detailKind = "saved-reports"; const my = ++viewSeq; ++renderSeq;
-  history.replaceState(null, "", "#query-reports");
+  visit("#query-reports");
   $("#detail").innerHTML = `<h2 class="overview-title">Saved workload scans</h2>
     <p class="desc">Reports on this computer, newest first. Browsing these results never starts a scan.</p>
     <form class="toolbar" id="saved-filters">
@@ -130,7 +161,7 @@ function savedScanHtml(r) {
 
 async function savedReport(id) {
   setPage("report"); detailKind = "saved-report"; const my = ++viewSeq; ++renderSeq;
-  history.replaceState(null, "", "#query-report/" + encodeURIComponent(id));
+  visit("#query-report/" + encodeURIComponent(id));
   $("#detail").textContent = "Reading saved report…";
   try {
     const report = await api("/api/query-report?report_id=" + encodeURIComponent(id));
@@ -142,7 +173,7 @@ async function savedReport(id) {
 
 async function docsPage() {
   setPage("docs"); detailKind = "docs"; const my = ++viewSeq; ++renderSeq;
-  history.replaceState(null, "", "#docs");
+  visit("#docs");
   $("#detail").textContent = "Loading documentation…";
   try { const d = await api("/api/docs"); if (my === viewSeq) $("#detail").innerHTML = d.html; }
   catch (err) { if (my === viewSeq) $("#detail").textContent = err.message; }
@@ -207,7 +238,7 @@ function updateRefreshProgress() {
 function refreshPage(project, dataset) {
   if (project || dataset) { selectedProjects = new Set(project ? [project] : []); selectedDatasets = new Set(dataset ? [dataset] : []); }
   setPage("refresh"); detailKind = "refresh"; ++viewSeq; ++renderSeq;
-  history.replaceState(null, "", "#refresh");
+  visit("#refresh");
   $("#detail").innerHTML = `<h2 class="overview-title">Refresh metadata</h2>
     <p class="desc">Import schemas, storage, partitions, clusters, routines, models and row-access policies. Recommendations and table insights are cached per project and location for 24 hours. Choose individual datasets or whole projects to discover accessible datasets, including new ones.</p>
     <p class="hint">Row samples are optional: load them on a table or use the CLI's --include-preview-rows flag. Including rows can add a material delay.</p>
@@ -247,7 +278,7 @@ async function reloadCatalog() {
   if (appPage !== "catalog" || view !== viewSeq) return;
   if (detailKind === "dataset") await openDataset(scopeDataset);
   else if (detailKind === "model" && current) await openModel(current);
-  else { search(); if (detailKind === "table" && current) await open(current); }
+  else { search(0, place()); if (detailKind === "table" && current) await open(current, true); }
 }
 
 async function startRefresh() {
@@ -279,7 +310,7 @@ async function pollRefresh() {
     if (isRefreshing() && refreshFlow.imported !== imported) {
       refreshFlow.imported = imported;
       await Promise.all([loadCatalog(), loadStats()]);
-      if (appPage === "catalog") search();
+      if (appPage === "catalog") search(0, place());
     }
     if (generation !== refreshFlow.generation) return;
     const completion = `${state.id}:${state.started_at}:${state.finished_at}:${state.status}`;
@@ -315,15 +346,16 @@ function renderTree() {
 }
 
 function selectScope(project = "", dataset = "") {
+  const prior = restoring || (scopeProject === project && scopeDataset === dataset ? place() : null);
   scopeProject = project; scopeDataset = dataset;
-  current = null; nextOffset = null; ++seq;
+  current = null; nextOffset = null; displayed = 0; ++seq;
   $("#more").hidden = true;
   $("#list").textContent = "Loading tables…";
   $("#count").textContent = "";
   $("#scope").textContent = dataset || project || "All projects";
   $("#q").placeholder = dataset ? "Search this dataset…" : project ? "Search this project…" : "Search tables, columns, descriptions…  (/ to focus)";
   renderTree();
-  search();
+  search(0, prior);
 }
 
 function crumbs(project, dataset) {
@@ -332,9 +364,10 @@ function crumbs(project, dataset) {
 
 function overview(project = "") {
   setPage("catalog");
+  showPane(restoring?.pane || "results");
   detailKind = "overview"; ++viewSeq; ++renderSeq;
   selectScope(project);
-  history.replaceState(null, "", project ? "#project/" + encodeURIComponent(project) : "#");
+  visit(project ? "#project/" + encodeURIComponent(project) : "#");
   renderOverview();
 }
 
@@ -370,11 +403,13 @@ function renderOverview() {
 }
 
 async function openDataset(dataset) {
+  const same = detailKind === "dataset" && scopeDataset === dataset;
   setPage("catalog");
+  showPane(restoring?.pane || (same ? mobilePane : "results"));
   const project = dataset.slice(0, dataset.lastIndexOf(".")), my = ++viewSeq;
   detailKind = "dataset"; ++renderSeq;
   selectScope(project, dataset);
-  history.replaceState(null, "", "#dataset/" + encodeURIComponent(dataset));
+  visit("#dataset/" + encodeURIComponent(dataset));
   $("#detail").textContent = "Loading dataset…";
   try {
     const d = await api("/api/dataset?dataset=" + encodeURIComponent(dataset));
@@ -408,28 +443,56 @@ async function loadCatalog() {
   } catch (err) { if (my === browseSeq) $("#tree").textContent = err.message; }
 }
 
-async function search(offset = 0) {
+function matchSnippet(description, q) {
+  if (!q || !description) return "";
+  const index = description.toLowerCase().indexOf(q.toLowerCase());
+  if (index < 0) return "";
+  const start = Math.max(0, index - 44), end = index + q.length + 64;
+  return `<div class="snippet">${start ? "…" : ""}${hl(description.slice(start, end), q)}${end < description.length ? "…" : ""}</div>`;
+}
+
+function resultLink(r, q) {
+  const parts = r.table.split("."), t = parts.pop(), d = parts.pop(), p = parts.join(".");
+  const cols = r.matched_columns.slice(0, 4).map(c => hl(c, q) + (c.toLowerCase().includes(q.toLowerCase()) ? "" : " (description)")).join(", ") + (r.matched_column_count > 4 ? ` +${r.matched_column_count - 4}` : "");
+  const selected = r.table === current && detailKind === "table";
+  return `<a href="#${esc(encodeURIComponent(r.table))}" class="r${selected ? " sel" : ""}" data-fqn="${esc(r.table)}" aria-current="${selected ? "page" : "false"}">
+    <div class="name"><span class="ds">${!scopeProject ? hl(p, q) + "." : ""}${!scopeDataset ? hl(d, q) + "." : ""}</span><b>${hl(t, q)}</b></div>
+    <div class="meta"><span>${bytes(r.bytes)}</span><span>${num(r.rows)} rows</span><span>${r.type === "VIEW" ? "view" : "full scan " + usd(r.full_scan_usd)}</span><span>${ago(r.modified)}</span>
+      ${r.metadata_level === "inventory" ? "<span>Name only</span>" : ""}</div>
+    ${matchSnippet(r.description, q)}
+    ${cols ? `<div class="cols">Columns · ${cols}</div>` : ""}</a>`;
+}
+
+async function search(offset = 0, prior = null) {
   const q = $("#q").value.trim(), my = ++seq;
   $("#more").disabled = true;
   try {
-  const page = await api("/api/search?q=" + encodeURIComponent(q) + "&offset=" + offset + scopeQuery());
-  if (my !== seq) return;
-  const rows = page.items;
-  displayed = (offset ? displayed : 0) + rows.length;
-  nextOffset = page.next_offset;
-  const coverage = page.inventory_tables ? ` · ${num(page.inventory_tables)} table${page.inventory_tables === 1 ? "" : "s"} searched by name only. Load schemas to search columns.` : "";
-  $("#count").textContent = `${displayed} table${displayed === 1 ? "" : "s"}${nextOffset != null ? " shown · more available" : ""}, largest first${coverage}`;
-  const html = rows.map(r => {
-    const parts = r.table.split("."), t = parts.pop(), d = parts.pop(), p = parts.join(".");
-    const cols = r.matched_columns.slice(0, 4).map(c => hl(c, q)).join(", ") + (r.matched_column_count > 4 ? ` +${r.matched_column_count - 4}` : "");
-    return `<div class="r${r.table === current ? " sel" : ""}" data-fqn="${esc(r.table)}">
-      <div class="name"><span class="ds">${!scopeProject ? hl(p, q) + "." : ""}${!scopeDataset ? hl(d, q) + "." : ""}</span><b>${hl(t, q)}</b></div>
-      <div class="meta"><span>${bytes(r.bytes)}</span><span>${num(r.rows)} rows</span><span>${r.type === "VIEW" ? "view" : "full scan " + usd(r.full_scan_usd)}</span><span>${ago(r.modified)}</span></div>
-      ${cols ? `<div class="cols">${cols}</div>` : ""}</div>`;
-  }).join("");
-  if (offset) $("#list").insertAdjacentHTML("beforeend", html);
-  else $("#list").innerHTML = html || `<div class="empty">${q ? `No tables match “${esc(q)}” in this scope.` : "No tables in this catalog scope."}</div>`;
-  $("#more").hidden = nextOffset == null;
+    const rows = [];
+    let page, cursor = offset;
+    // Restore enough pages for the previously visible result, without partial
+    // DOM writes when a newer search or navigation has already won.
+    do {
+      page = await api("/api/search?q=" + encodeURIComponent(q) + "&offset=" + cursor + scopeQuery());
+      if (my !== seq) return;
+      rows.push(...page.items);
+      cursor = page.next_offset;
+    } while (cursor != null && rows.length < (prior?.shown || 0) && page.items.length);
+    displayed = (offset ? displayed : 0) + rows.length;
+    nextOffset = page.next_offset;
+    const coverage = page.inventory_tables ? ` · ${num(page.inventory_tables)} table${page.inventory_tables === 1 ? "" : "s"} searched by name only. Load schemas to search columns.` : "";
+    $("#count").textContent = `${displayed} table${displayed === 1 ? "" : "s"}${nextOffset != null ? " shown · more available" : ""}, largest first${coverage}`;
+    const html = rows.map(r => resultLink(r, q)).join("");
+    if (offset) $("#list").insertAdjacentHTML("beforeend", html);
+    else {
+      const focused = document.activeElement?.dataset?.fqn;
+      $("#list").innerHTML = html || `<div class="empty">${q ? `No tables match “${esc(q)}” in this scope.` : "No tables in this catalog scope."}</div>`;
+      if (focused) [...document.querySelectorAll(".r")].find(el => el.dataset.fqn === focused)?.focus({preventScroll:true});
+      listTop = prior?.top || 0;
+      $("#results").scrollTop = listTop;
+      if (detailKind === "table") highlightSchema(q);
+    }
+    $("#more").hidden = nextOffset == null;
+    savePlace();
   } catch (err) {
     if (my === seq) $("#count").textContent = err.message;
   } finally {
@@ -438,6 +501,29 @@ async function search(offset = 0) {
 }
 
 function depth(path) { return (path.match(/\./g) || []).length; }
+
+function highlightSchema(q) {
+  const jump = $("#jump-column");
+  if (!jump) return;
+  const term = q.toLowerCase();
+  let first, count = 0;
+  document.querySelectorAll("#schema-body tr").forEach(row => {
+    const cells = row.querySelectorAll(".field-name, .field-description");
+    const hit = !!term && [...cells].some(cell => cell.textContent.toLowerCase().includes(term));
+    if (hit || row.classList.contains("match")) {
+      cells.forEach(cell => { cell.innerHTML = hl(cell.textContent, q); });
+    }
+    row.classList.toggle("match", hit);
+    if (hit) { first ||= row; ++count; }
+  });
+  jump.hidden = !count;
+  jump.textContent = `Jump to first match (${num(count)})`;
+  jump.onclick = () => {
+    first.tabIndex = -1;
+    first.focus({preventScroll:true});
+    first.scrollIntoView({block:"center", inline:"nearest"});
+  };
+}
 
 function labelChips(labels) {
   const entries = Object.entries(labels || {});
@@ -483,9 +569,10 @@ function sampleSection(t) {
 
 async function openModel(fqn) {
   setPage("catalog"); detailKind = "model"; const my = ++viewSeq; ++renderSeq;
+  showPane(restoring?.pane || "detail");
   const dataset = fqn.slice(0, fqn.lastIndexOf(".")), project = dataset.slice(0, dataset.lastIndexOf("."));
   selectScope(project, dataset); current = fqn;
-  history.replaceState(null, "", "#model/" + encodeURIComponent(fqn));
+  visit("#model/" + encodeURIComponent(fqn));
   $("#detail").textContent = "Loading model…";
   try {
     const m = await api("/api/model?fqn=" + encodeURIComponent(fqn));
@@ -627,7 +714,7 @@ function renderTable(t) {
   const tableDataset = t.dataset || t.fqn.slice(0, t.fqn.lastIndexOf("."));
   const tableProject = tableDataset.slice(0, tableDataset.lastIndexOf("."));
   $("#detail").innerHTML = `${crumbs(tableProject, tableDataset)}
-    <h2>${esc(t.fqn)}</h2>
+    <h2 tabindex="-1">${esc(t.fqn)}</h2>
     <div id="table-status" role="status" class="err"></div>
     <div class="chips">
       <span class="chip">${esc(t.type)}</span>
@@ -652,19 +739,21 @@ function renderTable(t) {
     ${t.partition?.range ? `<p class="hint">Partition range: ${esc(t.partition.range.start)} to ${esc(t.partition.range.end)} (exclusive), interval ${esc(t.partition.range.interval)}.</p>` : ""}
 
     <h3>Schema <span class="hint">${t.metadata_level === "inventory" ? "not loaded" : `${t.columns.length} column paths`}</span>
+      <button id="jump-column" hidden>Jump to first match</button>
       ${t.type === "TABLE" && t.metadata_level !== "inventory" ? `<button id="costs">${hasCosts ? "Refresh" : "Compute"} column costs</button><span class="hint">one free dry run per top-level column</span>` : ""}</h3>
     ${(t.cost_warnings || []).map(w => `<p class="hint">${esc(w)}</p>`).join("")}
     ${receiptHtml(t.receipt)}
-    <table><thead><tr><th>Column</th><th>Type</th><th>Mode</th><th>Scan cost</th>${hasDesc ? "<th>Description</th>" : ""}${hasMetadata ? "<th>Field metadata</th>" : ""}</tr></thead><tbody>
+    <div class="schema-scroll" role="region" aria-label="Table schema" tabindex="0">
+    <table><thead><tr><th>Column</th><th>Type</th><th>Mode</th><th>Scan cost</th>${hasDesc ? "<th>Description</th>" : ""}${hasMetadata ? "<th>Field metadata</th>" : ""}</tr></thead><tbody id="schema-body">
     ${t.columns.map(c => {
       const parts = c.path.split("."), leaf = parts.pop();
       const pre = parts.length ? `<span class="p">${esc(parts.join("."))}.</span>` : "";
       const bar = c.scan_bytes != null ? `<span class="bar" style="width:${Math.max(2, 120 * c.scan_bytes / maxScan)}px"></span><span class="num">${bytes(c.scan_bytes)}</span>` : "";
       const tag = (c.policy_tags || []).length ? ` <span class="tag" title="${esc(c.policy_tags.join("\n"))}">policy tag</span>` : "";
       const roles = [c.partition_column ? `partition · ${esc(t.partition?.kind || "")}` : "", c.clustering_order ? `cluster ${c.clustering_order}` : "", c.primary_key ? "primary key" : "", c.foreign_key ? "foreign key" : ""].filter(Boolean).map(r => `<span class="role-tag">${r}</span>`).join("");
-      return `<tr><td class="path" style="padding-left:${8 + 14 * depth(c.path)}px">${pre}${esc(leaf)}${tag}${roles}</td><td class="type">${esc(c.type)}</td>
-        <td class="type">${esc(c.mode)}</td><td class="cost">${bar}</td>${hasDesc ? `<td>${esc(c.description)}</td>` : ""}${hasMetadata ? `<td>${columnMetadata(c.metadata)}</td>` : ""}</tr>`;
-    }).join("")}</tbody></table>
+      return `<tr><td class="path" style="padding-left:${8 + 14 * depth(c.path)}px"><span class="field-name">${pre}${esc(leaf)}</span>${tag}${roles}</td><td class="type">${esc(c.type)}</td>
+        <td class="type">${esc(c.mode)}</td><td class="cost">${bar}</td>${hasDesc ? `<td class="field-description">${esc(c.description)}</td>` : ""}${hasMetadata ? `<td>${columnMetadata(c.metadata)}</td>` : ""}</tr>`;
+    }).join("")}</tbody></table></div>
 
     <h3>Preview ${["TABLE", "SNAPSHOT"].includes(t.type) ? `<button id="prev">${t.preview_sampled_at ? "Refresh sample" : "Load 10 rows"}</button>` : ""}<span class="hint">saves up to 10 rows locally · tabledata.list · free</span></h3><div id="prevout">${sampleSection(t)}</div>
     ${policiesSection(t)}${recommendationsSection(t.recommendations)}
@@ -683,6 +772,7 @@ function renderTable(t) {
     <div id="estout" class="est"></div>`;
 
   restoreEditor(t.fqn, same);
+  highlightSchema($("#q").value.trim());
   if ($("#copy-view")) $("#copy-view").onclick = async () => {
     try {
       await navigator.clipboard.writeText(t.view_sql);
@@ -761,20 +851,31 @@ async function estimate() {
   } catch (err) { if (active()) out.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
 }
 
-async function open(fqn) {
+async function open(fqn, reload = false) {
   const same = detailKind === "table" && current === fqn && $("#sql")?.dataset.table === fqn;
   setPage("catalog");
   detailKind = "table";
+  showPane(restoring?.pane || (reload && same ? mobilePane : "detail"));
   if (!same) { ++viewSeq; ++renderSeq; }
   const my = ++tableRequest, view = viewSeq, render = renderSeq;
   const active = () => my === tableRequest && view === viewSeq && render === renderSeq;
   current = fqn;
-  document.querySelectorAll(".r").forEach(el => el.classList.toggle("sel", el.dataset.fqn === fqn));
-  history.replaceState(null, "", "#" + encodeURIComponent(fqn));
-  if (!same) $("#detail").textContent = "Loading…";
+  document.querySelectorAll(".r").forEach(el => {
+    const selected = el.dataset.fqn === fqn;
+    el.classList.toggle("sel", selected);
+    el.setAttribute("aria-current", selected ? "page" : "false");
+  });
+  visit("#" + encodeURIComponent(fqn));
+  if (!same) $("#detail").textContent = "Loading " + fqn + "…";
   try {
     const t = await api("/api/table?fqn=" + encodeURIComponent(fqn));
-    if (active()) renderTable(t);
+    if (active()) {
+      renderTable(t);
+      if (!same) {
+        $("#detail").scrollTop = 0;
+        $("#detail h2").focus({preventScroll:true});
+      }
+    }
   } catch (err) {
     if (!active()) return;
     if (same) $("#table-status").textContent = "Showing the previous table details. " + err.message;
@@ -798,7 +899,7 @@ function costSummary(r) {
 
 async function costReport(hours = 24) {
   setPage("report");
-  history.replaceState(null, "", "#cost-report");
+  visit("#cost-report");
   detailKind = "report";
   const my = ++viewSeq;
   ++renderSeq;
@@ -913,9 +1014,31 @@ $("#refresh-catalog").onclick = async e => {
   try { await reloadCatalog(); }
   finally { e.target.disabled = false; }
 };
-$("#q").addEventListener("input", () => { ++seq; nextOffset = null; $("#more").hidden = true; clearTimeout(timer); timer = setTimeout(search, 150); });
+$("#mobile-projects").onclick = () => {
+  showPane(mobilePane === "projects" ? "results" : "projects");
+  savePlace();
+};
+$("#mobile-toggle").onclick = () => {
+  showPane(mobilePane === "detail" ? "results" : "detail");
+  const target = mobilePane === "detail" ? $("#detail h2") : $(".r.sel");
+  if (target) { target.tabIndex = target.matches("h2") ? -1 : 0; target.focus({preventScroll:true}); }
+  savePlace();
+};
+$("#q").addEventListener("input", () => {
+  showPane("results");
+  ++seq; nextOffset = null; $("#more").hidden = true; clearTimeout(timer); timer = setTimeout(search, 150);
+});
 $("#more").onclick = () => { if (nextOffset != null) search(nextOffset); };
-$("#list").addEventListener("click", e => { const r = e.target.closest(".r"); if (r) open(r.dataset.fqn); });
+$("#list").addEventListener("click", e => {
+  const link = e.target.closest("a.r");
+  if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  open(link.dataset.fqn);
+});
+for (const id of ["#results", "#browser"]) $(id).addEventListener("scroll", () => {
+  clearTimeout(scrollTimer);
+  scrollTimer = setTimeout(savePlace, 180);
+});
 document.addEventListener("keydown", e => { if (appPage === "catalog" && e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") { e.preventDefault(); $("#q").focus(); } });
 
 async function loadStats() {
@@ -925,15 +1048,45 @@ async function loadStats() {
     if (my === statsSeq) $("#stats").textContent = `${s.datasets} datasets · ${num(s.tables)} tables${s.routines ? " · " + coverageLabel("routines", s.routines, s.routines_complete) : ""} · ${sizeSummary(s)} · harvested ${ago(s.harvested_at)}`;
   } catch (err) { if (my === statsSeq) $("#stats").textContent = err.message; }
 }
+function routeLocation() {
+  const hash = location.hash || "#";
+  if (activeHash === hash) return; // A traversal can fire both popstate and hashchange.
+  clearTimeout(timer);
+  clearTimeout(scrollTimer);
+  ++seq;
+  activeHash = hash;
+  const saved = history.state?.sounding ? history.state : {};
+  restoring = saved;
+  $("#q").value = saved.query || "";
+  scopeProject = saved.project || ""; scopeDataset = saved.dataset || "";
+  if (saved.reportFilters) reportFilters = saved.reportFilters;
+  try {
+    if (hash.startsWith("#project/")) overview(decodeURIComponent(hash.slice(9)));
+    else if (hash.startsWith("#dataset/")) openDataset(decodeURIComponent(hash.slice(9)));
+    else if (hash.startsWith("#model/")) openModel(decodeURIComponent(hash.slice(7)));
+    else if (hash === "#cost-report") reportPage();
+    else if (hash === "#query-reports") savedReportsPage();
+    else if (hash.startsWith("#query-report/")) savedReport(decodeURIComponent(hash.slice(14)));
+    else if (hash === "#docs") docsPage();
+    else if (hash === "#refresh") {
+      setPage("refresh"); detailKind = "refresh"; const my = ++viewSeq;
+      catalogReady.then(() => { if (my === viewSeq) refreshPage(); });
+    } else if (hash === "#") overview();
+    else {
+      const table = decodeURIComponent(hash.slice(1));
+      selectScope(scopeProject, scopeDataset);
+      open(table);
+    }
+    $("#browser").scrollTop = saved.treeTop || 0;
+  } catch {
+    $("#detail").textContent = "This link is invalid. Select a table from the catalog.";
+  } finally {
+    restoring = null;
+  }
+}
+window.addEventListener("popstate", routeLocation);
+window.addEventListener("hashchange", routeLocation);
 loadStats();
 const catalogReady = loadCatalog();
 pollRefresh();
-if (location.hash.startsWith("#project/")) overview(decodeURIComponent(location.hash.slice(9)));
-else if (location.hash.startsWith("#dataset/")) openDataset(decodeURIComponent(location.hash.slice(9)));
-else if (location.hash.startsWith("#model/")) openModel(decodeURIComponent(location.hash.slice(7)));
-else if (location.hash === "#cost-report") reportPage();
-else if (location.hash === "#query-reports") savedReportsPage();
-else if (location.hash.startsWith("#query-report/")) savedReport(decodeURIComponent(location.hash.slice(14)));
-else if (location.hash === "#docs") docsPage();
-else if (location.hash === "#refresh") { setPage("refresh"); detailKind = "refresh"; const my = ++viewSeq; catalogReady.then(() => { if (my === viewSeq) refreshPage(); }); }
-else { search(); if (location.hash.length > 1) open(decodeURIComponent(location.hash.slice(1))); }
+routeLocation();

@@ -19,7 +19,11 @@ function harness() {
   const context = {
     console, setTimeout, clearTimeout,
     document: {querySelector: element, querySelectorAll: () => [], addEventListener() {}, activeElement: {tagName: 'BODY'}},
-    history: {replaceState(_a, _b, hash) {context.hash = hash;}}, location: {hash: ''},
+    window: {addEventListener() {}},
+    history: {
+      replaceState(state, _b, hash) {this.state = state; context.hash = context.location.hash = hash;},
+      pushState(state, _b, hash) {this.replaceState(state, _b, hash);},
+    }, location: {hash: ''},
     fetch(url, options) { return new Promise(resolve => pending.push({url, options, resolve})); },
   };
   vm.createContext(context);
