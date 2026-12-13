@@ -351,7 +351,8 @@ def test_checkpoint_authority_does_not_depend_on_wall_clock_order(monkeypatch, i
     assert observed['status'] == ('interrupted' if interrupted else 'complete')
 
 
-@pytest.mark.parametrize("problem", ["owner", "unqualified", "non_list", "extra_filter", "bad_filter", "samples", "bad_project"])
+@pytest.mark.parametrize("problem", ["owner", "unqualified", "non_list", "extra_filter", "bad_filter", "samples",
+                                     "bad_project", "alias", "missing", "count", "duplicates", "targets"])
 def test_invalid_saved_discovery_cannot_change_scope(monkeypatch, problem):
     job = refresh.Job(projects=["p"])
     state = json.loads(json.dumps(job.state))
@@ -365,6 +366,17 @@ def test_invalid_saved_discovery_cannot_change_scope(monkeypatch, problem):
         project["discovered_datasets"] = "p.d"
     elif problem == "bad_project":
         project.update(project="q", discovered_datasets=["q.d"])
+    elif problem == "alias":
+        state["project_aliases"] = {"p": "q"}
+        project.update(discovered_datasets=["q.d"])
+    elif problem == "missing":
+        del project["discovered_datasets"]
+    elif problem == "count":
+        project.update(discovered_datasets=[])
+    elif problem == "duplicates":
+        project.update(datasets=2, discovered_datasets=["p.d", "p.d"])
+    elif problem == "targets":
+        del state["requested_datasets"]
     elif problem == "extra_filter":
         state["filters"]["projects"] = ["q"]
     elif problem == "samples":
@@ -383,9 +395,66 @@ def test_invalid_saved_discovery_cannot_change_scope(monkeypatch, problem):
     harvest.assert_not_called()
 
 
-def test_project_number_retained_when_discovery_returns_name(monkeypatch):
-    client = Mock()
-    page = [NS(project="named-project", dataset_id="d")]
+def alias_client(monkeypatch):
+    from test_bq import fake_client
+    client = fake_client(monkeypatch)
+    page = [NS(project="p", dataset_id="d")]
     client.list_datasets.return_value = NS(pages=[type("Page", (list,), {"_raw_page": {}})(page)])
-    monkeypatch.setattr(bq, "client", lambda: client)
-    assert bq.project_datasets("123")["datasets"] == ["123.d"]
+    return client
+
+
+@pytest.mark.parametrize("projects", [[], ["123", "p"]])
+def test_project_number_and_name_share_one_snapshot_and_resume(monkeypatch, projects):
+    c = alias_client(monkeypatch)
+    options = dict(datasets=["123.d", "p.d"], projects=projects, include_preview_rows=True)
+    saved = refresh.Job(**options).run()
+    assert saved["status"] == "complete"
+    assert saved["project_aliases"] == {"123": "p"}
+    assert [r["dataset"] for r in saved["datasets"]] == ["p.d"]
+    c.list_tables.assert_called_once_with("p.d")
+    c.list_rows.assert_called_once()
+    with catalog.connect() as con:
+        assert catalog.stats(con)["tables"] == 1
+        assert catalog.describe(con, "p.d.t")["dataset"] == "p.d"
+    c.reset_mock()
+    resumed = refresh.Job(resume=True, **options).run()
+    assert resumed["status"] == "complete" and resumed["id"] == saved["id"]
+    c.list_datasets.assert_not_called()
+    c.get_dataset.assert_not_called()
+    c.list_rows.assert_not_called()
+
+
+@pytest.mark.parametrize("projects", [[], ["123"]])
+@pytest.mark.parametrize("exclude", ["123.d", "p.d"])
+def test_filters_apply_to_both_project_identities_before_sampling(monkeypatch, projects, exclude):
+    c = alias_client(monkeypatch)
+    targets = [] if projects else ["123.d", "p.d"]
+    saved = refresh.Job(targets, projects, include_preview_rows=True, exclude_datasets=[exclude]).run()
+    assert saved["status"] == "complete" and saved["excluded_datasets"] == ["p.d"]
+    assert saved["datasets"] == []
+    c.list_tables.assert_not_called()
+    c.list_rows.assert_not_called()
+
+
+def test_saved_project_number_cannot_redirect_an_unfinished_dataset(monkeypatch):
+    c = alias_client(monkeypatch)
+    job = refresh.Job(projects=["123"], include_preview_rows=True)
+    state = job.run()
+    state.update(status="interrupted", project_aliases={"123": "other"})
+    state["projects"][0]["discovered_datasets"] = ["other.d"]
+    state["datasets"][0].update(dataset="other.d", status="interrupted")
+    job.checkpoint.write_text(json.dumps(state))
+    c.reset_mock()
+    result = refresh.Job(projects=["123"], include_preview_rows=True, resume=True).run()
+    assert result["status"] == "failed" and "identity changed" in result["datasets"][0]["message"]
+    assert str(c.get_dataset.call_args.args[0]) == "123.d"
+    c.list_datasets.assert_not_called()
+    c.list_tables.assert_not_called()
+    c.list_rows.assert_not_called()
+
+
+def test_hidden_numeric_target_is_skipped_without_resolving(monkeypatch):
+    c = alias_client(monkeypatch)
+    state = refresh.Job(["123._hidden"]).run()
+    assert state["excluded_datasets"] == ["123._hidden"]
+    c.get_dataset.assert_not_called()

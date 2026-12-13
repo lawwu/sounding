@@ -218,6 +218,21 @@ def test_scan_rejection_returns_failure_json_and_preview_receipt(monkeypatch, ca
     assert "private denial" not in out.out and c.query.call_count == 2
 
 
+def test_qualified_include_hidden_remains_tracked_and_resumable(monkeypatch, capsys):
+    def harvest(datasets, progress):
+        assert datasets == ["p._hidden"]
+        return {"coverage": {"p._hidden": {"status": "partial", "warnings": ["Sample unavailable."]}}}
+    monkeypatch.setattr(bq, "harvest", harvest)
+    args = ("harvest", "p._hidden", "--include-hidden")
+    code, out = run(monkeypatch, capsys, *args)
+    saved = json.loads(out.out)
+    assert code == 2 and saved["status"] == "partial"
+    assert saved["datasets"][0]["message"] == "Sample unavailable."
+    monkeypatch.setattr(bq, "harvest", lambda *args: {})
+    code, out = run(monkeypatch, capsys, *args, "--resume")
+    assert code == 0 and json.loads(out.out)["id"] == saved["id"]
+
+
 def test_export_retains_selected_snapshots_across_refresh(seed, monkeypatch, capsys):
     from contextlib import contextmanager
     from sounding import catalog

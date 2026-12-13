@@ -61,34 +61,52 @@ def _read_checkpoint(path):
         if state.get("finished_at") is not None:
             dt.datetime.fromisoformat(state["finished_at"])
         explicit, requested = targets(state.get("requested_datasets"), state.get("requested_projects"))
-        allowed_projects = set(requested)
-        if any(type(state.get(k)) is not bool for k in ("inventory_only", "include_preview_rows")):
+        if explicit != state.get("requested_datasets") or requested != state.get("requested_projects"):
             raise ValueError
-        if state["inventory_only"] and state["include_preview_rows"]:
+        if state.get("phase") not in {"discovering", "harvesting", "finished"}:
             raise ValueError
-        _validate_filters(state.get("filters"))
-        integer(state.get("project_concurrency"), "project_concurrency", 1, 4)
+        aliases = state.get("project_aliases", {})
+        if not isinstance(aliases, dict):
+            raise ValueError
+        allowed = set(requested) | {_dataset_project(ds) for ds in explicit}
+        for number, name in aliases.items():
+            if number not in allowed or not number.isdecimal() or number == name:
+                raise ValueError
+            bq.project_identity(number, name)
+        allowed_projects = {aliases.get(p, p) for p in requested}
+        allowed_explicit = {_canonical(ds, aliases) for ds in explicit}
+        _validate_options(state.get("inventory_only"), state.get("include_preview_rows"),
+                          state.get("project_concurrency"), state.get("filters"))
         for collection, identity in (("projects", "project"), ("datasets", "dataset")):
             if not isinstance(state.get(collection), list):
                 raise ValueError
+            seen = set()
             for row in state[collection]:
                 if (not isinstance(row, dict) or not isinstance(row.get(identity), str)
+                        or row[identity] in seen
                         or row.get("status") not in {"queued", "running"} | FINISHED_ROWS | {"interrupted"}):
                     raise ValueError
+                seen.add(row[identity])
                 if collection == "datasets":
                     if any(type(row.get(k)) is not int or row[k] < 0 for k in ("done", "total")):
                         raise ValueError
-                    if _dataset_project(row["dataset"]) not in allowed_projects and row["dataset"] not in explicit:
+                    if _dataset_project(row["dataset"]) not in allowed_projects and row["dataset"] not in allowed_explicit:
                         raise ValueError
                 else:
-                    if row["project"] not in allowed_projects:
+                    if row["project"] not in requested:
+                        raise ValueError
+                    if row["status"] in ("complete", "partial") and "discovered_datasets" not in row:
                         raise ValueError
                     discovered = row.get("discovered_datasets", [])
-                    if not isinstance(discovered, list):
+                    if (not isinstance(discovered, list) or len(set(discovered)) != len(discovered)
+                            or type(row.get("datasets")) is not int or row["datasets"] != len(discovered)):
                         raise ValueError
                     for name in discovered:
-                        if _dataset_project(name) != row["project"]:
+                        if _dataset_project(name) != aliases.get(row["project"], row["project"]):
                             raise ValueError
+        if state["phase"] == "harvesting" or state["status"] in ("complete", "partial"):
+            if {r["project"] for r in state["projects"]} != set(requested):
+                raise ValueError
         return _snapshot(state)
     except FileNotFoundError:
         raise
@@ -98,6 +116,11 @@ def _read_checkpoint(path):
 
 def _dataset_project(dataset):
     return workload.identifier(bq.dataset_reference(dataset).project, "project")
+
+
+def _canonical(dataset, aliases):
+    project, name = dataset.rsplit(".", 1)
+    return f"{aliases.get(project, project)}.{name}"
 
 
 def targets(datasets=None, projects=None):
@@ -137,7 +160,13 @@ class Filters(TypedDict):
     include_hidden: bool
 
 
-def _validate_filters(filters):
+def _validate_options(inventory_only, include_preview_rows, project_concurrency, filters):
+    for name, value in (("inventory_only", inventory_only), ("include_preview_rows", include_preview_rows)):
+        if type(value) is not bool:
+            raise SoundingError(f"{name} must be a boolean.")
+    if inventory_only and include_preview_rows:
+        raise SoundingError("Inventory mode cannot include preview rows.")
+    integer(project_concurrency, "project_concurrency", 1, 4)
     if not isinstance(filters, dict) or type(filters.get("include_hidden")) is not bool:
         raise SoundingError("include_hidden must be a boolean.")
     if filters.keys() != {"include_hidden", "include_datasets", "exclude_datasets"}:
@@ -150,13 +179,15 @@ def _validate_filters(filters):
             text(pattern, key, 1300)
 
 
-def dataset_allowed(dataset: str, *, include_hidden=False, include_datasets=(), exclude_datasets=()) -> bool:
+def dataset_allowed(dataset: str, *, include_hidden=False, include_datasets=(), exclude_datasets=(), aliases=()) -> bool:
     """Direct harvest also accepts unqualified aliases. Both paths exclude hidden names."""
     name = dataset.rsplit(".", 1)[-1]
     if name.startswith("_") and not include_hidden:
         return False
+
     def matches(patterns):
-        return any(fnmatchcase(dataset, p) or fnmatchcase(name, p) for p in patterns)
+        return any(fnmatchcase(candidate, pattern) for candidate in (dataset, name, *aliases) for pattern in patterns)
+
     return (not include_datasets or matches(include_datasets)) and not matches(exclude_datasets)
 
 
@@ -172,6 +203,7 @@ class RefreshState(TypedDict):
     inventory_only: bool
     filters: Filters
     project_concurrency: int
+    project_aliases: NotRequired[dict[str, str]]
     excluded_datasets: list[str]
     projects: list[dict]
     datasets: list[dict]
@@ -184,16 +216,10 @@ class Job:
     def __init__(self, datasets=None, projects=None, progress=None, *, include_preview_rows=False, inventory_only=False, include_datasets=None,
                  exclude_datasets=None, include_hidden=False, project_concurrency=1, resume=False):
         self.datasets, self.projects = targets(datasets, projects)
-        if not isinstance(include_preview_rows, bool):
-            raise SoundingError("include_preview_rows must be a boolean.")
-        for name, value in (("inventory_only", inventory_only), ("resume", resume)):
-            if not isinstance(value, bool):
-                raise SoundingError(f"{name} must be a boolean.")
-        if inventory_only and include_preview_rows:
-            raise SoundingError("Inventory mode cannot include preview rows.")
-        integer(project_concurrency, "project_concurrency", 1, 4)
+        if type(resume) is not bool:
+            raise SoundingError("resume must be a boolean.")
         self.filters: Filters = {"include_datasets": [] if include_datasets is None else include_datasets, "exclude_datasets": [] if exclude_datasets is None else exclude_datasets, "include_hidden": include_hidden}
-        _validate_filters(self.filters)
+        _validate_options(inventory_only, include_preview_rows, project_concurrency, self.filters)
         self.inventory_only, self.project_concurrency, self.resume = inventory_only, project_concurrency, resume
         self.checkpoint = Path(str(catalog.CATALOG) + '.refresh.json')
         self.include_preview_rows = include_preview_rows
@@ -305,24 +331,33 @@ class Job:
     def _run(self):
         with catalog.connect():
             pass
-        datasets = list(self.datasets)
         previous_projects = {r['project']: r for r in self.state['projects']}
         with self.lock:
+            aliases = self.state.setdefault("project_aliases", {})
+            unverified = set(aliases)
             self.state['projects'] = [previous_projects.get(p, {"project": p, "status": "queued", "datasets": 0, "message": None}) for p in self.projects]
         def discover(row):
             project = row['project']
-            if row['status'] == 'complete' and 'discovered_datasets' in row:
+            if row['status'] == 'complete':
                 return
             with self.lock:
-                row.update(status='running', message=None)
+                row.update(status='running', message=None, datasets=0)
+                row.pop("discovered_datasets", None)
             try:
                 kwargs = {'include_hidden': True} if self.filters['include_hidden'] else {}
                 discovered = self._retry(lambda: bq.project_datasets(project, **kwargs), row)
-                if any(_dataset_project(ds) != project for ds in discovered["datasets"]):
+                owners = {_dataset_project(ds) for ds in discovered["datasets"]}
+                if len(owners) > 1:
                     raise SoundingError("Discovery returned a dataset outside the selected project.")
+                resolved = bq.project_identity(project, next(iter(owners), project))
+                if owners and resolved != aliases.get(project, resolved):
+                    raise SoundingError("This project number no longer matches the saved discovery. Start a new refresh.")
                 with catalog.connect(write=True) as con:
-                    con.execute("INSERT OR REPLACE INTO projects VALUES (?, ?)", [project, dt.datetime.now(dt.UTC)])
+                    con.execute("INSERT OR REPLACE INTO projects VALUES (?, ?)", [resolved, dt.datetime.now(dt.UTC)])
                 with self.lock:
+                    if project != resolved:
+                        aliases[project] = resolved
+                        unverified.discard(project)
                     row.update(status="complete", datasets=len(discovered["datasets"]), receipt=discovered["receipt"],
                                discovered_datasets=discovered['datasets'])
                     if discovered["unreachable"]:
@@ -333,22 +368,24 @@ class Job:
             self._checkpoint()
         with ThreadPoolExecutor(self.project_concurrency) as pool:
             list(pool.map(discover, self.state['projects']))
-        for row in self.state['projects']:
-            datasets.extend(row.get('discovered_datasets', []))
-        previous_datasets = {r['dataset']: r for r in self.state['datasets']}
-        with self.lock:
-            excluded = {ds for ds in set(datasets) if not dataset_allowed(ds, **self.filters)}
-            self.state['excluded_datasets'] = sorted(excluded)
-            self.state["datasets"] = [previous_datasets.get(ds, {"dataset": ds, "status": "queued", "done": 0, "total": 0,
-                                       "message": None}) for ds in sorted(set(datasets) - excluded)]
-            self.state["phase"] = "harvesting"
+        failures = self._select_datasets(aliases)
         self._checkpoint()
         groups = {}
         for row in self.state['datasets']:
+            if row["dataset"] in failures and row["status"] != "complete":
+                with self.lock:
+                    row.update(status="failed", message=failures[row["dataset"]])
+                continue
             groups.setdefault(row['dataset'].rsplit('.', 1)[0], []).append(row)
+
         def harvest_project(rows):
+            project = _dataset_project(rows[0]["dataset"])
+            numbers = [number for number in unverified if aliases[number] == project]
+            if numbers:
+                self._verify_aliases(rows, numbers)
             with ThreadPoolExecutor(bq.DATASET_WORKERS) as pool:
-                list(pool.map(self._dataset, rows))
+                list(pool.map(self._dataset, (row for row in rows if row["status"] != "failed")))
+
         with ThreadPoolExecutor(self.project_concurrency) as pool:
             list(pool.map(harvest_project, groups.values()))
         with self.lock:
@@ -363,6 +400,58 @@ class Job:
                 self.state['warnings'].append('Inventory mode omits schemas, view SQL and auxiliary metadata. Load table metadata explicitly for details.')
             return outcome
 
+    def _verify_aliases(self, rows, numbers):
+        # A saved mapping can help match filters, but never authorizes a read from
+        # another project. Verify it once against the original number, skipping
+        # completed datasets and trying the next if access to this one was lost.
+        for row in rows:
+            if row["status"] == "complete":
+                continue
+            name = row["dataset"].rsplit(".", 1)[-1]
+            try:
+                for number in numbers:
+                    if bq.dataset_project(f"{number}.{name}") != _dataset_project(row["dataset"]):
+                        raise SoundingError("Saved project identity changed. Start a new refresh.")
+            except Exception as error:
+                with self.lock:
+                    row.update(status="failed", message=public_error(error)[0])
+            else:
+                return
+
+    def _select_datasets(self, aliases):
+        # Explicit project numbers may be absent from project discovery.
+        # Resolve them before matching qualified filters or reading tables.
+        failures = {}
+        for ds in self.datasets:
+            number = _dataset_project(ds)
+            if not number.isdecimal() or number in aliases:
+                continue
+            if not dataset_allowed(ds, include_hidden=self.filters["include_hidden"]):
+                continue
+            try:
+                resolved = bq.dataset_project(ds)
+                if resolved != number:
+                    with self.lock:
+                        aliases[number] = resolved
+            except Exception as error:
+                failures[ds] = public_error(error)[0]
+        datasets = {_canonical(ds, aliases) for ds in self.datasets}
+        for row in self.state['projects']:
+            datasets.update(row.get('discovered_datasets', []))
+
+        def selected(ds):
+            owner, name = ds.rsplit(".", 1)
+            alternate = [f"{number}.{name}" for number, resolved in aliases.items() if resolved == owner]
+            return dataset_allowed(ds, aliases=alternate, **self.filters)
+
+        previous_datasets = {r['dataset']: r for r in self.state['datasets']}
+        with self.lock:
+            excluded = {ds for ds in datasets if not selected(ds)}
+            self.state['excluded_datasets'] = sorted(excluded)
+            self.state["datasets"] = [previous_datasets.get(ds, {"dataset": ds, "status": "queued", "done": 0, "total": 0,
+                                       "message": None}) for ds in sorted(datasets - excluded)]
+            self.state["phase"] = "harvesting"
+        return failures
 
     def _dataset(self, row):
         if row['status'] == 'complete':

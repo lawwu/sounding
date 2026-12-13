@@ -94,7 +94,10 @@ checkpoint gives an actionable recovery message even when a prior local result i
 cached, and is never silently resumed. Validate requested targets, mode, boolean
 options and filter patterns before reusing saved discovery. Discovered dataset
 names must belong to their requested project, including when the original request
-used a project number. The resume control shows the saved row-sample setting. A request rejected before publishing a
+used a project number. Record number-to-ID mappings for filtering, deduplication
+and checkpoint validation. Before reading tables on behalf of a saved alias,
+verify it with the original project number. The resume control shows the saved
+row-sample setting. A request rejected before publishing a
 checkpoint cannot replace the saved import's identity or resume targets, whether
 it was blocked by another worker or submitted with mismatched resume options.
 Its error is reported separately as `submission_error`; the browser shows that

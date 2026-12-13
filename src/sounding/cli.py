@@ -147,7 +147,8 @@ def _main() -> None:
     if getattr(a, "include_preview_rows", False):
         print("Warning: including preview rows can add a material delay (one extra data-read request per native table). "
               "Up to 10 rows / 256 KB per table will be stored locally. Metadata is saved before row downloads finish.", file=sys.stderr)
-    if a.cmd == "harvest" and not a.project and not (a.inventory_only or a.include_dataset or a.exclude_dataset or a.resume or a.project_concurrency != 1):
+    tracked_hidden = a.cmd == "harvest" and a.include_hidden and all("." in ds for ds in a.datasets)
+    if a.cmd == "harvest" and not a.project and not (a.inventory_only or a.include_dataset or a.exclude_dataset or tracked_hidden or a.resume or a.project_concurrency != 1):
         from .refresh import dataset_allowed
         datasets = []
         for dataset in a.datasets:

@@ -701,8 +701,9 @@ def test_column_batch_shares_one_client_until_all_workers_finish(seed, monkeypat
 
 def test_harvest_normalizes_before_deduplication_and_closes_on_invalid_input(monkeypatch):
     c = fake_client(monkeypatch)
-    bq.harvest(["d", "p.d"])
+    bq.harvest(["d", "p.d", "123.d"], include_preview_rows=True)
     c.list_tables.assert_called_once_with("p.d")
+    c.list_rows.assert_called_once()
     c.close.assert_called_once()
     c.reset_mock()
     with pytest.raises(SoundingError):

@@ -313,7 +313,10 @@ patterns matched against either the dataset name or `project.dataset`. Exclusion
 Hidden datasets are excluded unless `--include-hidden` is supplied, including explicit
 selections and unqualified names in direct `harvest` commands. Direct harvest
 prints exclusions and partial-coverage warnings to stderr. Tracked imports record
-the filters and exclusions in their saved progress. Filters do not
+the filters and exclusions in their saved progress. When BigQuery resolves a project
+number to a project ID, tracked imports match both names and save one snapshot.
+Resolving an explicit numeric target can require an extra `datasets.get` call.
+Filters do not
 delete previously imported data. Full metadata remains the default; inventory mode
 cannot be combined with `--include-preview-rows`.
 

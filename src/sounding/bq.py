@@ -61,6 +61,30 @@ def dataset_reference(dataset: str, default_project: str | None = None) -> bigqu
     return ref
 
 
+def project_identity(requested: str, resolved: str) -> str:
+    """BigQuery may return a canonical project ID for a requested project number."""
+    workload.identifier(resolved, "project")
+    if resolved != requested and (not requested.isdecimal() or resolved.isdecimal()):
+        raise SoundingError("Discovery returned a dataset outside the selected project.")
+    return resolved
+
+
+def _canonical_dataset(ref, resource):
+    if not ref.project.isdecimal():
+        return ref
+    identity = resource["datasetReference"]
+    if identity["datasetId"] != ref.dataset_id:
+        raise SoundingError("The returned dataset does not match the selected dataset.")
+    return bigquery.DatasetReference(project_identity(ref.project, identity["projectId"]), ref.dataset_id)
+
+
+def dataset_project(dataset: str) -> str:
+    """Resolve an explicit numeric target before matching project-qualified filters."""
+    ref = dataset_reference(dataset)
+    with closing(client()) as c:
+        return _canonical_dataset(ref, c.get_dataset(ref, timeout=30).to_api_repr()).project
+
+
 def project_datasets(project: str, *, include_hidden=False) -> dict:
     """Discover accessible datasets; hidden names require explicit inclusion."""
     workload.identifier(project, "project")
@@ -69,9 +93,7 @@ def project_datasets(project: str, *, include_hidden=False) -> dict:
     try:
         for page in c.list_datasets(project=project, page_size=1000, timeout=30, include_all=include_hidden).pages:
             unreachable.update((page._raw_page or {}).get("unreachable", []))
-            # A project number can resolve to a named project in the response.
-            # Keep the requested identity for filtering and checkpoint validation.
-            datasets.extend(f"{project}.{d.dataset_id}" for d in page)
+            datasets.extend(f"{project_identity(project, d.project)}.{d.dataset_id}" for d in page)
     finally:
         c.close()
     return {"datasets": sorted(set(datasets)), "unreachable": sorted(unreachable),
@@ -186,11 +208,19 @@ def _harvest(c: bigquery.Client, datasets, progress, include_preview_rows):
     counts = {"datasets.get": 0, "tables.get": 0, "routines.get": 0, "models.get": 0}
     coverage = {}
     counts_lock = threading.Lock()
+    claimed = set()
     progress.add(len(refs))  # one unit per dataset's list calls; tables and routines add theirs
 
     def crawl(ref) -> None:
-        ds = str(ref)
         dataset_resource = c.get_dataset(ref).to_api_repr()
+        ref = _canonical_dataset(ref, dataset_resource)
+        ds = str(ref)
+        with counts_lock:
+            counts["datasets.get"] += 1
+            if ds in claimed:
+                progress.advance()
+                return
+            claimed.add(ds)
         table_refs = [i.reference for i in c.list_tables(ds)]
         progress.add(len(table_refs))
         with ThreadPoolExecutor(GET_TABLE_WORKERS) as pool:
@@ -284,7 +314,6 @@ def _harvest(c: bigquery.Client, datasets, progress, include_preview_rows):
         extra = f", {len(routine_rows)} routines" if routines_status == "harvested" else ", routines denied"
         progress.log(f"{ds}: {len(fetched)} tables, {len(col_rows)} column paths{extra}, {len(model_rows)} models (snapshot {sid})")
         with counts_lock:
-            counts["datasets.get"] += 1
             counts["tables.get"] += len(fetched)
             counts["routines.get"] += len(routines)
             counts["models.get"] += len(model_rows)
@@ -355,8 +384,10 @@ def harvest_inventory(datasets, progress=None):
     try:
         for dataset in datasets:
             ref = dataset_reference(dataset, c.project)
-            ds = str(ref)
             resource = c.get_dataset(ref).to_api_repr()
+            ds = str(_canonical_dataset(ref, resource))
+            if ds in coverage:
+                continue
             refs = [i.reference for i in c.list_tables(ds)]
             progress.add(len(refs) + 1)
             def get(r):
