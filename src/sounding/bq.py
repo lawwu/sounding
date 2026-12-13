@@ -18,7 +18,7 @@ import re
 import sys
 import threading
 import uuid
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
@@ -440,11 +440,36 @@ def combine_receipts(receipts: list[dict]) -> dict:
             "source": "BigQuery's response to each dry run"}
 
 
+_column_worker = threading.local()
+
+
+@contextmanager
+def _column_pool():
+    """A dedicated pool shares one lazy client for just this batch of dry runs."""
+    with ExitStack() as resources:
+        lock = threading.Lock()
+        shared = None
+
+        def batch_client():
+            nonlocal shared
+            with lock:
+                if shared is None:
+                    shared = resources.enter_context(closing(client()))
+                return shared
+
+        def initialize():
+            _column_worker.connect = batch_client
+
+        with ThreadPoolExecutor(DRY_RUN_WORKERS, initializer=initialize) as pool:
+            yield pool  # workers finish before the shared client closes
+
+
 def dry_run(sql: str) -> dict:
     text(sql, "sql", MAX_SQL_LENGTH)
     # Every statement, INFORMATION_SCHEMA included, is submitted only as a dry run, which
     # BigQuery never bills or executes; test_every_query_is_serialized_as_a_dry_run guards it.
-    with closing(client()) as c:
+    connect = getattr(_column_worker, "connect", None)
+    with (nullcontext(connect()) if connect else closing(client())) as c:
         job = c.query(sql, job_config=bigquery.QueryJobConfig(dry_run=True, use_query_cache=False))
     receipt = dry_run_receipt(job)
     reported = job.total_bytes_processed
@@ -540,7 +565,7 @@ def column_costs(fqn: str, progress: Quiet | None = None) -> dict:
 
     targets = cols + ([partition_col] if partition_col is not None and partition_col not in cols else [])
     try:
-        with ThreadPoolExecutor(DRY_RUN_WORKERS) as pool:
+        with _column_pool() as pool:
             runs = list(pool.map(cost, targets))
     finally:
         progress.close()

@@ -672,6 +672,33 @@ def test_remote_failure_closes_client(monkeypatch, seed, action):
     c.close.assert_called_once()
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_column_batch_shares_one_client_until_all_workers_finish(seed, monkeypatch, fail):
+    seed(columns=[column_row("one"), column_row("two"), column_row("three")])
+    client = Mock()
+    make = Mock(return_value=client)
+    monkeypatch.setattr(bq, "client", make)
+    barrier = threading.Barrier(3, timeout=5)
+    def query(sql, **kwargs):
+        barrier.wait()
+        client.close.assert_not_called()
+        if fail and "two" in sql:
+            raise RuntimeError("failed column")
+        return query_job(300)
+    client.query.side_effect = query
+    if fail:
+        with pytest.raises(RuntimeError, match="failed column"):
+            bq.column_costs("p.d.t")
+    else:
+        assert bq.column_costs("p.d.t")["receipt"]["calls"] == 3
+    make.assert_called_once()
+    client.close.assert_called_once()
+    client.query.side_effect = None
+    client.query.return_value = query_job(5)
+    bq.dry_run("SELECT 1")
+    assert make.call_count == 2 and client.close.call_count == 2
+
+
 def test_harvest_normalizes_before_deduplication_and_closes_on_invalid_input(monkeypatch):
     c = fake_client(monkeypatch)
     bq.harvest(["d", "p.d"])
