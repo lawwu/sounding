@@ -15,17 +15,19 @@ async function api(path, body) {
   const headers = {"X-Sounding-Token": token};
   if (body) headers["Content-Type"] = "application/json";
   const r = await fetch(path, {headers, ...(body ? {method: "POST", body: JSON.stringify(body)} : {})});
-  const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error || r.statusText); return j;
+  const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
 
 // A receipt is evidence copied from BigQuery's response (dry runs) or the call type (free API calls).
 function receiptHtml(r) {
   if (!r) return "";
-  if (r.call.startsWith("jobs.insert")) {
+  const free = r.free === true;
+  if (r.call?.startsWith("jobs.insert")) {
     const n = r.calls ? `${r.calls} dry runs · ` : "";
     const jobs = r.calls ? `${r.jobs_created} jobs created` : (r.job_id ? `job ${esc(r.job_id)} created` : "no job created");
-    return `<div class="receipt${r.free ? "" : " unconfirmed"}" title="${esc(r.source)}">${r.free ? "✓" : "⚠"} Receipt from BigQuery: ${n}dry run ${r.dry_run_confirmed ? "confirmed" : "NOT confirmed"} · billed ${r.billed_bytes == null ? "unknown" : bytes(r.billed_bytes)} · ${jobs}</div>`;
+    return `<div class="receipt${free ? "" : " unconfirmed"}" title="${esc(r.source)}">${free ? "✓" : "⚠"} Receipt from BigQuery: ${n}dry run ${r.dry_run_confirmed ? "confirmed" : "NOT confirmed"} · billed ${r.billed_bytes == null ? "unknown" : bytes(r.billed_bytes)} · ${jobs}</div>`;
   }
+  if (!free) return '<div class="receipt unconfirmed">Free status unconfirmed</div>';
   return `<div class="receipt" title="${esc(r.source)}">✓ Receipt: <code>${esc(r.call)}</code> · free API calls, no job created</div>`;
 }
 
@@ -109,11 +111,18 @@ function updateRefreshProgress() {
   $("#refresh-banner").innerHTML = progressHtml(refreshState) + '<button data-page="refresh">View refresh</button>';
   if (appPage !== "refresh" || !$("#refresh-progress")) return;
   $("#start-refresh").disabled = refreshBusy();
-  if ($("#resume-import")) $("#resume-import").disabled = refreshBusy();
+  const resume = $("#resume-import");
+  resume.hidden = !refreshState.id || !["failed", "partial", "interrupted"].includes(refreshState.status);
+  resume.disabled = refreshBusy() || resume.hidden;
+  resume.textContent = refreshState.include_preview_rows ? "Resume with row samples" : "Resume last import";
   const rows = [...(refreshState.projects || []).map(r => ({...r, target:r.project, progress:`${r.datasets} datasets discovered`})),
     ...(refreshState.datasets || []).map(r => ({...r, target:r.dataset, progress:`${r.done} / ${r.total} items`}))];
   $("#refresh-progress").innerHTML = refreshState.status === "idle" ? '<p class="hint">Choose a scope and start a refresh. Progress will remain visible while you browse other tabs.</p>' :
-    `<div class="refresh-box">${progressHtml(refreshState)}<p class="hint">Mode: ${refreshState.inventory_only ? "inventory" : "full metadata"} · Include: ${esc((refreshState.filters?.include_datasets || []).join(", ") || "all datasets")} · Exclude: ${esc((refreshState.filters?.exclude_datasets || []).join(", ") || "none")} · Hidden datasets: ${refreshState.filters?.include_hidden ? "included" : "excluded"} · ${num((refreshState.excluded_datasets || []).length)} datasets excluded</p>${(refreshState.warnings || []).map(w => `<p class="hint">${esc(w)}</p>`).join("")}</div>
+    `<div class="refresh-box">${progressHtml(refreshState)}
+     <p><strong>Saved targets</strong> · ${esc([...(refreshState.requested_projects || []), ...(refreshState.requested_datasets || [])].join(", ") || "Unavailable")}</p>
+     <p class="hint">${refreshState.inventory_only ? "Inventory" : "Full metadata"} · Include ${esc((refreshState.filters?.include_datasets || []).join(", ") || "all datasets")} · Exclude ${esc((refreshState.filters?.exclude_datasets || []).join(", ") || "none")} · Hidden datasets ${refreshState.filters?.include_hidden ? "included" : "excluded"} · ${num((refreshState.excluded_datasets || []).length)} datasets excluded</p>
+     ${refreshState.include_preview_rows ? '<p class="notes"><strong>Row samples enabled.</strong> This import reads and saves up to 10 rows per native table on this computer, including when resumed.</p>' : '<p class="hint">No row samples requested.</p>'}
+     ${(refreshState.warnings || []).map(w => `<p class="hint">${esc(w)}</p>`).join("")}</div>
      <div class="scroll"><table><thead><tr><th>Project / dataset</th><th>Status</th><th>Progress</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r.target)}${r.message ? `<div class="err">${esc(r.message)}</div>` : ""}</td><td class="status-${esc(r.status)}">${esc(r.status)}</td><td>${esc(r.progress)}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
@@ -132,17 +141,22 @@ function refreshPage(project, dataset) {
       <label>Include datasets<input id="refresh-include" placeholder="*prod*, project.dataset"></label>
       <label>Exclude datasets<input id="refresh-exclude" placeholder="stage*, *_scratch"></label>
       <label>Concurrent projects<input id="refresh-concurrency" type="number" min="1" max="4" value="1"></label></div>
-    <p><label><input id="refresh-hidden" type="checkbox"> Include hidden datasets</label> ${refreshState.id ? '<button id="resume-import">Resume last import</button>' : ""}</p>
-    <p class="hint">Patterns match dataset names or project.dataset. Exclusions win. Inventory omits schemas and view SQL until you load them on a table. Resume uses the same targets, filters and mode; completed datasets are skipped.</p>
-    <div id="refresh-error" class="err" role="status"></div><div id="refresh-progress"></div>`;
+    <p><label><input id="refresh-hidden" type="checkbox"> Include hidden datasets</label></p>
+    <p class="hint">Patterns match dataset names or project.dataset. Exclusions win. Inventory omits schemas and view SQL. Starting here imports metadata only and replaces the last checkpoint.</p>
+    <div id="refresh-error" class="err" role="status"></div>
+    <h3>Last import <button id="resume-import" hidden aria-describedby="refresh-progress">Resume last import</button></h3>
+    <p class="hint">Resume uses the saved targets, filters and sample setting below. Completed datasets are skipped.</p>
+    <div id="refresh-progress"></div>`;
   $("#start-refresh").onclick = startRefresh;
-  if ($("#resume-import")) $("#resume-import").onclick = async () => {
-    if (refreshBusy()) return;
+  $("#resume-import").onclick = async () => {
+    if (refreshBusy() || $("#resume-import").hidden) return;
     $("#refresh-error").textContent = "";
     const my = viewSeq;
     try {
       await submitRefresh({projects:refreshState.requested_projects, datasets:refreshState.requested_datasets,
-        inventory_only:!!refreshState.inventory_only, include_preview_rows:!!refreshState.include_preview_rows, ...(refreshState.filters || {}),
+        inventory_only:refreshState.inventory_only === true, include_preview_rows:refreshState.include_preview_rows === true,
+        include_datasets:refreshState.filters?.include_datasets || [], exclude_datasets:refreshState.filters?.exclude_datasets || [],
+        include_hidden:refreshState.filters?.include_hidden === true,
         project_concurrency:refreshState.project_concurrency || 1, resume:true});
     } catch (err) { if (my === viewSeq) $("#refresh-error").textContent = err.message; }
   };
@@ -246,21 +260,35 @@ function overview(project = "") {
   renderOverview();
 }
 
+function sizeSummary(s) {
+  if (!s.unknown_size_tables) return bytes(s.bytes);
+  const known = s.known_bytes == null ? "Size unknown" : bytes(s.known_bytes) + " known";
+  return `${known} · ${num(s.unknown_size_tables)} missing size${s.unknown_size_tables === 1 ? "" : "s"}`;
+}
+
+function coverageLabel(kind, count, status) {
+  if (status === "harvested" || status === true) return `${num(count)} ${kind}`;
+  if (status === "not_requested") return kind + " not requested";
+  if (status === "denied") return kind + " access denied";
+  if (status === "quota") return kind + " quota reached";
+  return count ? `${num(count)} ${kind} saved · incomplete` : kind + " unknown";
+}
+
 function renderOverview() {
-  const my = viewSeq, project = scopeProject;
+  const my = ++renderSeq, project = scopeProject;
   const p = hierarchy.find(p => p.project === scopeProject);
   const datasets = p ? p.datasets : [];
   $("#detail").innerHTML = `${crumbs(scopeProject)}<div class="eyebrow">Local catalog · free to browse</div>
     <h2 class="overview-title">${project ? esc(project) : "Explore your catalog"}</h2>
-    <p class="desc">${p ? datasets.length ? `${num(datasets.length)} datasets · ${num(p.tables)} tables · ${num(p.routines)} routines · ${num(p.models || 0)} models. Choose a dataset to explore its tables and settings.` : "No accessible, non-hidden datasets were found during the last project discovery." : project ? "Datasets appear here as their imports finish. Follow progress in the sidebar or Refresh metadata tab." : "Enter a Google Cloud project ID to start importing its datasets, or browse a saved project below."}</p>
+    <p class="desc">${p ? datasets.length ? `${num(datasets.length)} datasets · ${num(p.tables)} tables · ${coverageLabel("routines", p.routines, p.routines_complete)} · ${coverageLabel("models", p.models, p.models_complete)}. Choose a dataset to explore its tables and settings.` : "No accessible, non-hidden datasets were found during the last project discovery." : project ? "Datasets appear here as their imports finish. Follow progress in the sidebar or Refresh metadata tab." : "Enter a Google Cloud project ID to start importing its datasets, or browse a saved project below."}</p>
     <div class="toolbar">${p ? `<button class="primary" data-refresh-project="${esc(p.project)}">Refresh this project…</button>` : '<button class="primary" data-page="refresh">Refresh projects or datasets…</button>'}</div>
     <div class="cards">${project ? datasets.map(d => `<button class="catalog-card" data-dataset="${esc(d.dataset)}">
-      <strong>${esc(d.dataset_id)}</strong><span class="hint">${num(d.tables)} tables · ${num(d.routines)} routines · ${num(d.models || 0)} models${d.location ? " · " + esc(d.location) : ""}</span>
-      ${d.description ? `<p>${esc(d.description.slice(0, 180))}</p>` : ""}<span class="hint">${bytes(d.bytes)} · harvested ${ago(d.harvested_at)}</span></button>`).join("")
+      <strong>${esc(d.dataset_id)}</strong><span class="hint">${num(d.tables)} tables · ${coverageLabel("routines", d.routines, d.routines_status)} · ${coverageLabel("models", d.models, d.models_status)}${d.location ? " · " + esc(d.location) : ""}</span>
+      ${d.description ? `<p>${esc(d.description.slice(0, 180))}</p>` : ""}<span class="hint">${sizeSummary(d)} · harvested ${ago(d.harvested_at)}</span></button>`).join("")
       : hierarchy.map(p => `<button class="catalog-card" data-project="${esc(p.project)}"><strong>${esc(p.project)}</strong><span class="hint">${num(p.datasets.length)} datasets · ${num(p.tables)} tables</span><p>Explore datasets →</p></button>`).join("")}</div>${project ? '<div id="project-recommendations"></div>' : ""}`;
   if (project) api("/api/recommendations?project=" + encodeURIComponent(project)).then(r => {
-    if (my === viewSeq && detailKind === "overview" && scopeProject === project) $("#project-recommendations").innerHTML = recommendationsSection(r);
-  }).catch(err => { if (my === viewSeq && detailKind === "overview") $("#project-recommendations").textContent = err.message; });
+    if (my === renderSeq && detailKind === "overview" && scopeProject === project) $("#project-recommendations").innerHTML = recommendationsSection(r);
+  }).catch(err => { if (my === renderSeq && detailKind === "overview" && scopeProject === project) $("#project-recommendations").textContent = err.message; });
 }
 
 async function openDataset(dataset) {
@@ -278,14 +306,14 @@ async function openDataset(dataset) {
       ["Default table expiry", d.default_table_expiration_ms == null ? null : num(d.default_table_expiration_ms / 864e5) + " days"],
       ["Default partition expiry", d.default_partition_expiration_ms == null ? null : num(d.default_partition_expiration_ms / 864e5) + " days"]].filter(([, v]) => v != null);
     $("#detail").innerHTML = `${crumbs(project)}<div class="eyebrow">Dataset · local snapshot</div><h2 class="overview-title">${esc(dataset.slice(dataset.lastIndexOf(".") + 1))}</h2>
-      <div class="chips"><span class="chip">${num(d.tables)} tables</span><span class="chip">${num(d.routines.length)} routines</span>${d.location ? `<span class="chip">${esc(d.location)}</span>` : ""}${saved ? `<span class="chip" title="${esc(saved.harvested_at)}">harvested ${ago(saved.harvested_at)}</span>` : ""}</div>
+      <div class="chips"><span class="chip">${num(d.tables)} tables</span><span class="chip">${coverageLabel("routines", d.routines.length, d.routines_status)}</span><span class="chip">${coverageLabel("models", (d.models || []).length, d.models_status)}</span>${d.location ? `<span class="chip">${esc(d.location)}</span>` : ""}${saved ? `<span class="chip" title="${esc(saved.harvested_at)}">harvested ${ago(saved.harvested_at)}</span>` : ""}</div>
       ${d.friendly_name ? `<p>${esc(d.friendly_name)}</p>` : ""}${d.description ? `<p class="desc">${esc(d.description)}</p>` : ""}${labelChips(d.labels)}
-      <p class="desc">${d.tables ? "Choose a table from the list to inspect its schema and metadata. Search is scoped to this dataset." : "This dataset has no tables in its latest saved snapshot."}</p>
+      <p class="desc">${d.tables ? "Choose a table to see its saved metadata. Search is scoped to this dataset." : "This dataset has no tables in its latest saved snapshot."}</p>
       <div class="toolbar"><button class="primary" data-refresh-dataset="${esc(dataset)}">Refresh this dataset…</button></div>
       ${settings.length ? `<h3>Dataset settings</h3><dl class="details">${settings.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>` : ""}
       ${d.routines_status === "denied" ? '<p class="notes">Routine metadata was unavailable during the last harvest because access was denied.</p>' : ""}
       ${d.routines.length ? `<h3>Routines</h3><div class="scroll"><table><thead><tr><th>Name</th><th>Type</th><th>Language</th><th>Returns</th></tr></thead><tbody>${d.routines.map(r => `<tr><td class="path" title="${esc(r.signature)}">${esc(r.routine.slice(r.routine.lastIndexOf(".") + 1))}</td><td>${esc(r.type)}</td><td>${esc(r.language)}</td><td>${esc(r.returns)}</td></tr>`).join("")}</tbody></table></div>` : ""}
-      <h3>Models <span class="hint">${num((d.models || []).length)} saved</span></h3>${metadataStatus(d.models_status, d.models_message)}
+      <h3>Models <span class="hint">${d.models?.length ? num(d.models.length) + " saved" : ""}</span></h3>${metadataStatus(d.models_status, d.models_message)}
       ${(d.models || []).length ? `<table><thead><tr><th>Name</th><th>Type</th><th>Details</th></tr></thead><tbody>${d.models.map(m => `<tr><td><button data-model="${esc(m.fqn)}">${esc(m.model_id)}</button></td><td>${esc(m.type || "Unknown")}</td><td>${esc(m.metadata_status)}</td></tr>`).join("")}</tbody></table>` : d.models_status === "harvested" ? '<p class="hint">No models found in this dataset.</p>' : ""}
       ${recommendationsSection(d.recommendations)}`;
   } catch (err) { if (my === viewSeq) $("#detail").innerHTML = `<div class="err">${esc(err.message)}</div>`; }
@@ -311,7 +339,8 @@ async function search(offset = 0) {
   const rows = page.items;
   displayed = (offset ? displayed : 0) + rows.length;
   nextOffset = page.next_offset;
-  $("#count").textContent = `${displayed} table${displayed === 1 ? "" : "s"}${nextOffset != null ? " shown · more available" : ""}, largest first`;
+  const coverage = page.inventory_tables ? ` · ${num(page.inventory_tables)} table${page.inventory_tables === 1 ? "" : "s"} searched by name only. Load schemas to search columns.` : "";
+  $("#count").textContent = `${displayed} table${displayed === 1 ? "" : "s"}${nextOffset != null ? " shown · more available" : ""}, largest first${coverage}`;
   const html = rows.map(r => {
     const parts = r.table.split("."), t = parts.pop(), d = parts.pop(), p = parts.join(".");
     const cols = r.matched_columns.slice(0, 4).map(c => hl(c, q)).join(", ") + (r.matched_column_count > 4 ? ` +${r.matched_column_count - 4}` : "");
@@ -402,7 +431,7 @@ async function openProject(e) {
   try {
     const started = await submitRefresh({projects:[project], datasets:[]});
     if (started && my === viewSeq) overview(project);
-  } catch (err) { $("#project-error").textContent = err.message; }
+  } catch (err) { if (my === viewSeq) $("#project-error").textContent = err.message; }
 }
 
 // Declared keys, storage and lineage. Missing values are unknown, so their rows are omitted.
@@ -413,12 +442,16 @@ function detailsSection(t) {
     rows.push(["Foreign key", `${esc(fk.columns.map(c => c[0]).join(", "))} → ${esc(fk.references)} (${esc(fk.columns.map(c => c[1]).join(", "))})`]);
   const s = t.storage;
   if (s) {
-    const part = (label, active, longTerm) => active != null || longTerm != null
-      ? `${label} ${bytes((active || 0) + (longTerm || 0))} <span class="hint">(${bytes(active)} active, ${bytes(longTerm)} long-term)</span>` : "";
-    const logical = part("logical", s.active_logical, s.long_term_logical);
-    const physical = part("physical", s.active_physical, s.long_term_physical);
-    const travel = s.time_travel_physical ? ` · time travel ${bytes(s.time_travel_physical)}` : "";
-    if (logical || physical) rows.push(["Storage", [logical, physical].filter(Boolean).join(" · ") + travel]);
+    const part = (label, total, active, longTerm) => {
+      if (total == null && active == null && longTerm == null) return "";
+      const size = total ?? (active != null && longTerm != null ? active + longTerm : null);
+      const parts = [active != null && bytes(active) + " active", longTerm != null && bytes(longTerm) + " long-term"].filter(Boolean);
+      return `${label} ${size == null ? "total unknown" : bytes(size)}${parts.length ? ` <span class="hint">(${parts.join(", ")})</span>` : ""}`;
+    };
+    const logical = part("logical", s.total_logical, s.active_logical, s.long_term_logical);
+    const physical = part("physical", s.total_physical, s.active_physical, s.long_term_physical);
+    const travel = s.time_travel_physical != null ? "time travel " + bytes(s.time_travel_physical) : "";
+    if (logical || physical || travel) rows.push(["Storage", [logical, physical, travel].filter(Boolean).join(" · ")]);
   }
   if (t.base_table) rows.push([t.base_kind === "SNAPSHOT" ? "Snapshot of" : "Clone of", esc(t.base_table)]);
   if (t.external) rows.push(["External source", esc([t.external.sourceFormat, ...(t.external.sourceUris || []).slice(0, 3)].filter(Boolean).join(" · "))]);
@@ -561,7 +594,7 @@ async function estimate() {
     const price = r.usd_on_demand_range;
     const cost = !price ? "unknown" : price.min == null ? `up to ${usd(price.max)}` : price.min === price.max ? usd(price.max) : `${usd(price.min)}–${usd(price.max)}`;
     out.innerHTML = `<span class="big num">${r.bytes == null ? "Unknown scan size" : bytes(r.bytes)}</span> · ${esc(r.estimate_status)} · <b>${cost}</b>
-      <span class="chip free">dry run · free</span><br><span class="hint">${esc(r.price_basis)}<br>
+      ${r.receipt?.free === true ? '<span class="chip free">dry run · free</span>' : '<span class="chip">Free status unconfirmed</span>'}<br><span class="hint">${esc(r.price_basis)}<br>
       Reported tables${r.referenced_tables_complete ? "" : " (may be incomplete)"}: ${r.referenced_tables.map(esc).join(", ") || "none reported"}<br>
       ${r.warnings.map(esc).join("<br>")}</span>${receiptHtml(r.receipt)}`;
   } catch (err) { if (active()) out.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
@@ -696,7 +729,7 @@ async function loadStats() {
   const my = ++statsSeq;
   try {
     const s = await api("/api/stats");
-    if (my === statsSeq) $("#stats").textContent = `${s.datasets} datasets · ${num(s.tables)} tables${s.routines ? ` · ${num(s.routines)} routines` : ""} · ${bytes(s.bytes)} · harvested ${ago(s.harvested_at)}`;
+    if (my === statsSeq) $("#stats").textContent = `${s.datasets} datasets · ${num(s.tables)} tables${s.routines ? " · " + coverageLabel("routines", s.routines, s.routines_complete) : ""} · ${sizeSummary(s)} · harvested ${ago(s.harvested_at)}`;
   } catch (err) { if (my === statsSeq) $("#stats").textContent = err.message; }
 }
 loadStats();

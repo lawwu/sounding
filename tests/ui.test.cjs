@@ -436,3 +436,70 @@ test('submission rejection is shown separately from the saved import state', () 
   assert.match(html, /Last refresh request: Resume rejected &lt;script&gt;/);
   assert.doesNotMatch(html, /<script>/);
 });
+
+test('older recommendations cannot replace a newer answer for the same project', async () => {
+  for (const ok of [true, false]) {
+    const h = harness();
+    await new Promise(resolve => setImmediate(resolve));
+    h.run('overview("p"); renderOverview()');
+    const [old, latest] = h.pending.filter(r => r.url === '/api/recommendations?project=p');
+    const answer = description => ({scopes:[{kind:'recommendations',location:'us',items:[{description}]}]});
+    latest.resolve({ok:true, json:async () => answer('latest advice')});
+    await new Promise(resolve => setImmediate(resolve));
+    old.resolve({ok, json:async () => ok ? answer('superseded') : {error:'late failure'}});
+    await new Promise(resolve => setImmediate(resolve));
+    const recommendations = h.element('#project-recommendations');
+    assert.match(recommendations.innerHTML, /latest advice/);
+    assert.doesNotMatch(recommendations.innerHTML + recommendations.textContent, /superseded|late failure/);
+  }
+});
+
+test('coverage distinguishes a known total, a partial size and an actual zero', () => {
+  const h = harness();
+  const record = h.run('detailsSection({storage:{total_logical:30000000,active_logical:15000000,active_physical:100}})');
+  assert.match(record, /logical 30.0 MB/);
+  assert.match(record, /physical total unknown/);
+  assert.match(h.run('detailsSection({storage:{active_logical:10,long_term_logical:0}})'), /logical 10 B/);
+  assert.match(h.run('sizeSummary({known_bytes:5,unknown_size_tables:2})'), /5 B known · 2 missing sizes/);
+  assert.match(h.run('sizeSummary({bytes:0,unknown_size_tables:0})'), /0 B/);
+  assert.doesNotMatch(h.run('coverageLabel("routines",0,"not_requested")'), /0 routines/);
+  assert.match(h.run('coverageLabel("models",0,"denied")'), /access denied/);
+  assert.match(h.run('coverageLabel("routines",0,"harvested")'), /0 routines/);
+});
+
+test('empty search retains inventory coverage for the selected scope', async () => {
+  const h = harness();
+  h.element('#q').value = 'column';
+  const search = h.run('search()');
+  h.resolve('/api/search?q=column&offset=0', {items:[],next_offset:null,inventory_tables:125});
+  await search;
+  assert.match(h.element('#count').textContent, /125 tables searched by name only/);
+  assert.match(h.element('#list').innerHTML, /No tables match/);
+});
+
+test('resume shows saved scope, warns about samples and submits only saved settings', async () => {
+  const h = harness();
+  await new Promise(resolve => setImmediate(resolve));
+  h.run('refreshPage()');
+  assert.equal(h.element('#resume-import').hidden, true);
+  h.context.resume = {id:'saved',status:'partial',requested_projects:['<script>'],requested_datasets:['p.d'],
+    include_preview_rows:true,filters:{include_datasets:['*orders*'],exclude_datasets:['temp*'],include_hidden:true}};
+  h.run('refreshState = resume; updateRefreshProgress()');
+  const button = h.element('#resume-import'), summary = h.element('#refresh-progress').innerHTML;
+  assert.equal(button.hidden, false);
+  assert.match(button.textContent, /row samples/);
+  assert.match(summary, /&lt;script&gt;, p.d/);
+  assert.match(summary, /10 rows per native table/);
+  h.element('#refresh-projects').value = 'edited';
+  const started = button.onclick();
+  const request = h.resolve('/api/refresh', {status:'complete',datasets:[],projects:[]});
+  const body = JSON.parse(request.options.body);
+  assert.equal(body.include_preview_rows, true);
+  assert.deepEqual(body.datasets, ['p.d']);
+  assert.deepEqual(body.projects, ['<script>']);
+  assert.deepEqual(body.exclude_datasets, ['temp*']);
+  assert.equal(body.include_hidden, true);
+  await started;
+  assert.equal(button.hidden, true);
+  h.resolve('/api/refresh', {status:'idle'});
+});
