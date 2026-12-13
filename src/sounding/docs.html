@@ -8,6 +8,8 @@
   <section data-doc-content="overview">
     <h3>Browse first</h3>
     <p>Catalog pages read saved metadata. No Google credentials or Google calls are needed to browse projects, datasets, table schemas and saved estimates.</p>
+    <p>Search checks names, column paths and descriptions. The results count tells you how many tables are searchable by name only. Press Enter on a table link to open it, then use <b>Jump to first match</b> to inspect a matching field. Back and Forward restore the list. On a phone, <b>Projects &amp; datasets</b> opens the tree and <b>Back to results</b> returns to your place.</p>
+    <p>Table pages show harvest and modification times separately. Expand <b>Saved view definition</b> to read or copy SQL. The cost guard suggests a partition filter when required. It keeps drafts per table in this tab's memory while metadata changes. Reloading the web page clears those drafts.</p>
     <p>Enter a project ID under <b>Open a Google Cloud project</b> and choose <b>Open &amp; import</b>. Sounding starts importing its accessible datasets immediately, using existing credentials. Datasets appear as metadata is saved; progress stays visible while you browse.</p>
     <p><b>Reload catalog</b> rereads the local file. <b>Refresh metadata</b> contacts BigQuery using existing Google credentials and saves new snapshots. A whole-project refresh discovers accessible, non-hidden datasets. Select several projects or datasets to refresh together; overlapping selections are deduplicated.</p>
     <p>Each dataset is published atomically. A failure retains its previous snapshot while other datasets finish. Datasets no longer visible in a project are retained locally. Refresh progress is saved beside the catalog and survives browser and server restarts. Status reads also follow newer imports from the CLI or another server after the local worker finishes. Interrupted imports can be resumed with the same targets, filters and mode.</p>
@@ -38,6 +40,10 @@ sounding show orders --project my-project
 sounding show id --dataset my-project.analytics
 sounding describe my-project.analytics.orders
 sounding dataset my-project.analytics</pre>
+    <h3>Export the catalog</h3>
+    <pre>sounding export &gt; tables.jsonl
+sounding export orders --dataset my-project.analytics</pre>
+    <p><code>export</code> matches a literal substring of the full table name. <code>show</code> also matches column paths and descriptions. Export writes one JSON object per line in name order, without saved row samples or recommendations. The line count goes to stderr. New dataset snapshots do not change the selection while the export runs.</p>
     <pre>sounding model my-project.analytics.revenue_model
 sounding recommendations my-project</pre>
     <h3>Refresh with progress</h3>
@@ -61,6 +67,8 @@ sounding harvest my-project.analytics --include-preview-rows
 sounding refresh --project my-project --include-preview-rows</pre>
     <p>Refresh and project-level harvest print the final result as JSON to stdout and progress to stderr. Partial or failed imports exit with code 2. One refresh per catalog can run at a time; reads remain available. Repeat <code>--project</code> to include several projects; explicitly named datasets are combined with discovered datasets without duplicates.</p>
     <h3>Inspect cost and usage</h3>
+    <p>Check <code>complete</code> on a cost report. If a region was unreachable, the list was truncated or billed bytes are missing, the window total is unknown. <code>known_billed_bytes</code> covers only the jobs with billing data. Column costs also stay unknown when dry runs give upper bounds or an inconsistent partition baseline.</p>
+    <p>Choose <b>Cost report → Browse saved reports</b> to inspect a previous scan without contacting Google. If a submission is uncertain, check the receipt's <code>requested_job_id</code>, job project and location before attempting another scan. A failed or blocked scan prints JSON and exits with code 2.</p>
     <p>The Cost report ranks the top 20 individual runs or exact-SQL groups by total billed bytes, slot time or execution count. Rankings cover the scanned history (at most the newest 1,000 jobs for the current identity in the configured job project). Missing metrics are labeled; script child jobs are excluded from totals to avoid double counting. SQL text appears only through Show query. Different literals and formatting remain separate; normalized-query analysis is available through the explicitly billed query-opportunities command.</p>
     <pre>sounding column-costs my-project.analytics.orders
 sounding estimate 'SELECT order_id FROM `my-project.analytics.orders`'
@@ -75,7 +83,8 @@ sounding query-opportunities --location US --hours 720
 
 # Execute only when a billed scan is intended
 sounding query-opportunities --location US --hours 720 --allow-billed
-sounding query-report</pre>
+sounding query-reports --project my-project --location US
+sounding query-report REPORT_ID</pre>
     <p>The scan defaults to a 100 MiB byte cap; <code>--max-bytes-billed</code> changes it within the supported bounds. It does not cap capacity/slot charges. Routine commands: <code>routines [text]</code> and <code>routine project.dataset.routine</code>.</p>
   </section>
   <section data-doc-content="mcp" hidden>
@@ -94,11 +103,13 @@ sounding query-report</pre>
       <tr><td><code>search_routines</code>, <code>describe_routine</code></td><td>Local functions, procedures, signatures and definitions.</td></tr>
       <tr><td><code>describe_model</code>, <code>project_recommendations</code></td><td>Local model metadata and cached recommendations/insights with coverage.</td></tr>
       <tr><td><code>refresh_metadata</code>, <code>refresh_status</code></td><td>Start a background refresh with datasets and/or projects, then poll the catalog's latest status. Free metadata calls.</td></tr>
-      <tr><td><code>preview_rows</code>, <code>estimate_query_cost</code></td><td>Free previews and dry runs with receipts; unknown estimates remain unknown.</td></tr>
+      <tr><td><code>saved_preview_rows</code></td><td>Explicitly read 1–10 saved rows locally. No Google calls.</td></tr>
+      <tr><td><code>preview_rows</code>, <code>estimate_query_cost</code></td><td>Live previews and dry runs with receipts. Unknown estimates remain unknown.</td></tr>
       <tr><td><code>cost_report</code>, <code>table_query_history</code>, <code>inspect_query_job</code></td><td>Free job metadata. Table history defaults to 30 days; SQL inspection requires include_sql=true.</td></tr>
       <tr><td><code>query_opportunities</code></td><td>Free preview by default. allow_billed=true requires authorization for one capped metadata scan.</td></tr>
-      <tr><td><code>query_opportunity_report</code></td><td>Read a saved workload report without calling Google.</td></tr>
+      <tr><td><code>list_query_opportunity_reports</code>, <code>query_opportunity_report</code></td><td>List or open saved attempts without calling Google.</td></tr>
     </tbody></table></div>
+    <p><code>describe_table</code> and <code>load_table_metadata</code> return sample status, timestamp and row count only. Use <code>saved_preview_rows</code> to read saved values. Boolean flags such as <code>allow_billed</code> and <code>include_sql</code> require JSON booleans.</p>
     <pre>refresh_metadata(projects=["my-project", "other-project"])
 refresh_status()
 search_catalog(q="order", dataset="my-project.analytics")
@@ -110,7 +121,9 @@ table_query_history(table="my-project.analytics.orders", days=30)</pre>
     <p>POST requests also require a same-origin <code>Origin</code> header and <code>Content-Type: application/json</code>. The server listens only on loopback, validates Host and Origin, rejects cross-site requests, and does not enable CORS.</p>
     <div class="scroll"><table><thead><tr><th>Endpoint</th><th>Input / result</th></tr></thead><tbody>
       <tr><td>GET <code>/api/browse</code></td><td>Saved projects and datasets.</td></tr>
-      <tr><td>GET <code>/api/search</code></td><td>q, project, dataset, offset; returns items and next_offset.</td></tr>
+      <tr><td>GET <code>/api/search</code></td><td>q, project, dataset, offset. Returns items, inventory_tables and next_offset.</td></tr>
+      <tr><td>GET <code>/api/query-reports</code></td><td>Optional project, location, scope and offset. Returns up to 20 local summaries and next_offset.</td></tr>
+      <tr><td>GET <code>/api/query-report</code></td><td>Required report_id. Returns saved results and receipts.</td></tr>
       <tr><td>GET <code>/api/table</code>, <code>/api/dataset</code></td><td>fqn or dataset query parameter.</td></tr>
       <tr><td>GET <code>/api/model</code>, <code>/api/recommendations</code></td><td>fqn or project query parameter; saved data only.</td></tr>
       <tr><td>GET <code>/api/stats</code>, <code>/api/docs</code></td><td>Local catalog totals or this documentation.</td></tr>
@@ -132,7 +145,7 @@ table_query_history(table="my-project.analytics.orders", days=30)</pre>
 sounding load-metadata tenant-one.analytics.events
 sounding harvest --project tenant-one --inventory-only --exclude-dataset 'stage*' --resume</pre>
 <p>Repeat <code>--include-dataset</code> and <code>--exclude-dataset</code> for glob patterns matching dataset names or project.dataset. Exclusions win. Hidden datasets require <code>--include-hidden</code>. Receipts show filters and skipped datasets; old catalog data is retained.</p>
-<p><code>--project-concurrency</code> accepts 1–4 (default 1). Each project keeps the existing per-dataset request limits. Project imports save a checkpoint beside the catalog; resume skips completed datasets and retries unfinished ones. Start a new run to discover newly added datasets. The UI provides <b>Resume last import</b>.</p>
+<p><code>--project-concurrency</code> accepts 1–4 (default 1). Project imports save a checkpoint beside the catalog. Resume skips completed datasets and retries unfinished ones. Start a new run to discover newly added datasets. <b>Resume last import</b> shows the saved scope. <b>Resume with row samples</b> also reads and saves up to 10 rows per native table locally.</p>
 <p>HTTP <code>POST /api/refresh</code> and MCP <code>refresh_metadata</code> accept <code>inventory_only</code>, <code>include_datasets</code>, <code>exclude_datasets</code>, <code>include_hidden</code>, <code>project_concurrency</code> and <code>resume</code>. HTTP <code>POST /api/load-metadata</code> takes <code>fqn</code>; MCP <code>load_table_metadata</code> takes <code>table</code>.</p>
 <p>Catalog schema 7 shares flattened definitions and stores column costs against integer table snapshot IDs. Older versions cannot open upgraded catalogs. Separate compaction may be needed to reclaim physical disk space; no history is pruned automatically.</p></section>
 

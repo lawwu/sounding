@@ -80,7 +80,10 @@ are. Piped output gets plain per-dataset lines.
 Tables that require a partition filter get one in every column-cost dry run
 (`WHERE <partition column> IS NOT NULL`), and the partition column's own bytes are
 subtracted from each other column, so the costs stay per column. Rows in the NULL
-partition, if any, are not counted, and the command says so.
+partition, if any, are not counted, and the command says so. Each batch shares
+one client. Only precise measurements are saved. Upper bounds, missing
+estimates, an imprecise baseline or a negative difference leave the affected
+`scan_bytes` unknown. Recomputing costs replaces earlier measurements.
 
 Each dataset publishes its metadata snapshot in one transaction. Optional row samples, when requested, are attached afterward so metadata is browseable sooner. A table or routine deleted between the list call and its get call is skipped
 with a log line. A failed dataset
@@ -115,9 +118,15 @@ uv run sounding export --project my-project --dataset my-project.analytics
   the numbers are. `sounding describe` reports it too.
 - Sample rows and recommendations are left out. Sample rows are data, not metadata; read
   them with `sounding describe` or `sounding preview`.
-- `q` matches the table's full name only, as a literal substring. Unlike `sounding show`,
-  the result is not paged: every match is printed, in name order.
-- The count of tables goes to stderr, so stdout is only the tables.
+- `q` matches a literal substring of the full table name. `sounding show` also
+  searches column paths and descriptions. Both use case-insensitive matching.
+- The export pins the selected table snapshot IDs, names and harvest times at
+  the start. A concurrent dataset refresh cannot replace tables between pages.
+  Explicit schema loads and cost calculations within a pinned snapshot can
+  still change values before that page is read.
+- Sounding reads 200 tables at a time in name order and releases the catalog
+  lock before formatting and printing. The emitted line count goes to stderr.
+  If a pinned snapshot is missing, the command fails. Discard the partial output.
 - A number BigQuery did not report is `null`, never 0.
 
 ### Cost receipts
@@ -137,9 +146,13 @@ Opt-in workload scans return their actual job ID, billed bytes and slot time ins
 - **`sounding cost-report`** lists the jobs this identity ran in the job project over
   a window: 24 hours by default, up to the 180 days BigQuery keeps. It uses the free
   `jobs.list` call and shows each job's billed bytes and list price.
-  - Sounding's metadata, preview and dry-run calls create no jobs. A window using
-    only these operations shows **0 jobs**. Opt-in workload scans do create jobs
-    and appear in this report.
+  - Check `complete` before using window totals. Unreachable locations, more
+    than 1,000 jobs or missing query billing data make `billed_bytes` and
+    `usd_on_demand` null. `known_billed_bytes` is the subtotal for
+    `known_billed_jobs`. Inspect `unreachable`, `truncated` and
+    `missing_billed_jobs` for gaps. A complete empty window still reports zero.
+  - Metadata, previews and dry runs create no jobs. Opt-in workload scans
+    create jobs and appear in this report.
   - A query run by any other tool in that project appears with its own billed bytes.
   - It does not show jobs billed to other projects or by other identities, and it
     prices at list rate, so your Cloud Billing report remains the final word.
@@ -163,7 +176,8 @@ uv run sounding query-opportunities --location US --hours 168 --allow-billed
 uv run sounding query-opportunities --location EU --project my-project \
   --scope project --rank-by slot_ms --allow-billed
 
-# Reopen the latest saved report (or pass a report_id), with no BigQuery call.
+# List saved attempts locally, then reopen the latest or pass a report_id.
+uv run sounding query-reports --project my-project --location EU --scope project
 uv run sounding query-report
 
 # Free inspection of a representative job; SQL text is explicitly opt-in.
@@ -214,6 +228,18 @@ emails are not selected or persisted by the scan. `inspect-job --include-sql` pr
 SQL without saving it; SQL and labels may contain sensitive values. A failed scan
 returns `status: failed` with available billing evidence; a blocked scan returns
 `status: blocked`. The CLI exits with code 2 for either, retaining the JSON response.
+
+For attempted execution, `receipt.submission` distinguishes `submitted`,
+`rejected` and `unknown`. The client allocates `requested_job_id` before its one
+submission. If the response is lost, look up that ID with `inspect-job` using the
+receipt's job project and location before retrying. A confirmed job retains its
+`job_id` and available statistics even if reading or converting results fails.
+Failed attempts can appear in saved reports alongside successful scans. Check
+`status` before using the results. A failed preview submits no execution.
+
+`query-reports` returns 20 summaries per page, newest first. Use `next_offset`
+with `--offset`. The browser's **Cost report → Browse saved reports** shows the
+same local history and opens receipts, warnings, findings and sample job IDs.
 
 The design draws on Google's [BigQuery observability guidance](https://github.com/google/skills/tree/main/skills/cloud/bigquery-observability)
 and [optimization guidance](https://github.com/google/skills/tree/main/skills/cloud/bigquery-optimization),
@@ -277,14 +303,17 @@ It does not request or retain schemas or view SQL, and skips routines, models,
 row policies, recommendations and samples. Missing values remain unknown. The table
 page's **Load full table metadata** button (CLI `load-metadata`, MCP
 `load_table_metadata`, HTTP `POST /api/load-metadata`) explicitly fetches its schema,
-view SQL and row policies. Local searches never fetch missing schemas; column searches
-cannot match inventory-only entries. A later inventory refresh creates a new inventory
+view SQL and row policies. Local searches never fetch missing schemas. The
+`inventory_tables` count includes all name-only entries in the selected scope,
+even for an empty search result. A later inventory refresh creates a new inventory
 snapshot; earlier full snapshots remain in history.
 
 `--include-dataset` and `--exclude-dataset` accept repeatable, case-sensitive glob
 patterns matched against either the dataset name or `project.dataset`. Exclusions win.
 Hidden datasets are excluded unless `--include-hidden` is supplied, including explicit
-selections. Receipts record the active filters and excluded datasets. Filters do not
+selections and unqualified names in direct `harvest` commands. Direct harvest
+prints exclusions and partial-coverage warnings to stderr. Tracked imports record
+the filters and exclusions in their saved progress. Filters do not
 delete previously imported data. Full metadata remains the default; inventory mode
 cannot be combined with `--include-preview-rows`.
 
@@ -300,7 +329,10 @@ checkpoint, but do not remove catalog history.
 Resume preserves the import ID and starts a new `started_at` timestamp for the
 attempt. Stopped attempts report `complete`, `partial`, `failed` or `interrupted`;
 only `pending` and `running` are active. Failures are checkpointed while the refresh
-still owns its lock. An unreadable checkpoint requires a new refresh.
+still owns its lock. Saved dataset identities and discovery ownership are
+validated before any Google call. An inconsistent checkpoint is left in place
+for diagnosis and requires a new refresh. The browser identifies the saved scope
+and labels a sampling-enabled attempt **Resume with row samples**.
 Rejected requests report `submission_error` separately from the saved import's
 status, keeping its original targets available for resume.
 
@@ -341,7 +373,8 @@ timestamps, alias-keyed snapshots). The first time Sounding opens one, it rename
 next to itself (for example `catalog.v1-20261105T082205.duckdb`), starts an empty
 catalog at the same path, and prints a notice. Re-run `sounding harvest` for your
 datasets. Nothing is deleted. A catalog from a *newer* Sounding is refused and left
-untouched.
+untouched. Every connection checks the version under the file lock, including
+connections from a running UI or MCP process after a catalog upgrade.
 
 ### Catalog UI
 
@@ -362,16 +395,25 @@ dataset settings separately from tables. The browser groups those latest snapsho
 project, so existing catalogs work immediately without another harvest or a migration.
 Enter a project ID under **Open a Google Cloud project** and choose **Open & import** to discover and import its datasets immediately. The catalog updates as metadata is saved; empty projects discovered this way are remembered too. Uses existing credentials, with no sign-in flow.
 
-The page has live search over table names, column paths and descriptions, and reports which
-columns matched. Pick a table to see its size, freshness, full-scan cost, and nested schema,
+Search matches table names, column paths, and table and field descriptions.
+Results include excerpts and matching paths. Open a result with Enter or in a
+new tab. **Jump to first match** focuses the matching schema row. Back and
+Forward restore the scope, search text and position in the results. On narrow
+screens, **Projects & datasets** opens the tree and **Back to results** returns
+to the list. Pick a table to see its size, freshness, full-scan cost, and nested schema,
 plus notes, labels, declared keys, storage, and which columns have policy tags.
+Missing sizes are counted separately from known bytes. Saved views expose their
+definition and a **Copy SQL** action.
 The menu separates **Catalog**, **Cost report**, **Refresh metadata**, and **Docs & API**.
 Documentation includes CLI commands, MCP setup/tools and the internal local HTTP API.
 The Cost report tab lists jobs run in the job project over a chosen window, with their billed bytes.
 Table pages provide these free actions, with receipts:
 - **Column costs:** one dry run per column, drawn as bars.
 - **Preview:** 10 rows via `tabledata.list`.
-- **Cost guard:** paste SQL and see the bytes and dollars it would scan, without running it.
+- **Cost guard** starts with an editable example, including a predicate for a
+  required partition filter. SQL drafts, selection and job-history filters stay
+  in this tab's memory per table across catalog updates. They are never added
+  to browser history or local storage. Reloading the web page clears them.
 - **Top queries:** choose 1–180 days (default **30**), a job project, user/project
   visibility, and rank individual query jobs by billed bytes or slot time. Load
   history explicitly; **Show SQL & details** uses `jobs.get` and never saves SQL.
@@ -479,9 +521,11 @@ discarded when the selection changes, and catalog text is escaped before display
 | `preview_rows`, `estimate_query_cost`, `cost_report` | Yes, free calls only; each result carries a receipt or job list |
 | `inspect_query_job` | Yes, free `jobs.get`; SQL is opt-in |
 | `query_opportunities` | Free preview by default; `allow_billed=true` executes one byte-capped metadata query |
-| `query_opportunity_report` | Never; reads a saved report by ID, or the latest across all scopes |
+| `query_opportunity_report`, `list_query_opportunity_reports` | Never. Read the latest or an exact ID, or list saved attempts by project, location and scope |
+| `load_table_metadata` | Free schema and policy reads, without sample data |
+| `saved_preview_rows` | Never. Returns saved data only when explicitly requested |
 
-`search_catalog(q="", limit=50, offset=0)` returns `{items, next_offset}`; pass
+`search_catalog(q="", limit=50, offset=0)` returns `{items, next_offset, inventory_tables}`. Pass
 `next_offset` as `offset` to continue. Limits are 1–100 tables and 20 matching paths
 per table; `matched_column_count` retains the full count. Search descriptions are
 excerpts; `describe_table` returns the full schema and descriptions. Paging reflects
@@ -489,6 +533,13 @@ the latest catalog at each request, so a concurrent harvest can change page cont
 Optional `project` and `dataset` parameters scope search by exact identity.
 `search_routines` pages the same way and returns 1000-character body excerpts;
 `describe_routine` returns the whole body, and `describe_dataset` lists signatures only.
+**MCP compatibility change.** `describe_table` and `load_table_metadata` omit
+`preview_rows` even if a sample was saved. They report `preview_status`,
+`preview_sampled_at` and `preview_row_count`. Use `saved_preview_rows(table, n=5)`
+for 1–10 local rows. `rows` is null when no sample is available. CLI `describe`
+still includes saved rows. MCP boolean flags, including `allow_billed` and
+`include_sql`, require JSON booleans. Strings and numbers are rejected.
+
 `preview_rows` returns `{rows, receipt}`, accepts 1–50 rows and rejects views/external tables without querying
 them. Tool failures use MCP protocol errors, with credential and filesystem details
 removed. For estimates, agents must inspect `estimate_status`, `warnings`,
@@ -517,7 +568,7 @@ and the Python MCP SDK is the reference implementation.
 5. ✅ Catalog UI (`sounding ui`) with project and dataset overviews, scoped search, column costs, preview and a dry-run cost guard
 6. Opt-in billed profiling behind a byte cap and approval, with results cached in the catalog
 7. ✅ Keep table metadata, dataset settings, routines, BigQuery ML models, row-access policies and cached partition/cluster recommendations
-8. ✅ Opt-in query opportunity scans, saved reports and free job inspection; next: workload trends and a UI for reports
+8. ✅ Opt-in query opportunity scans, a saved-report browser and free job inspection. Workload trends are planned.
 
 ## Stability
 
@@ -597,6 +648,15 @@ the JavaScript security, pagination and stale-response tests (run by pytest;
 skipped with an explicit reason if Node is missing). CI installs Node and runs the
 full suite. Tests also cover process/thread locks, rollback, Arrow field mapping,
 legacy catalogs, UTC round trips, price minimums, HTTP security, and MCP over stdio.
+
+Chromium regressions run in CI on Python 3.14. They use a temporary catalog,
+a loopback server and simulated Google responses. To run them locally, install
+the optional browser group and Chromium shell first.
+
+```bash
+uv run --locked --group browser python -m playwright install --only-shell chromium
+uv run --locked --group browser pytest -q tests/test_browser.py
+```
 
 The [state machine map](docs/state-machines.md) records runtime lifecycles, transition
 owners, recovery rules, and the regression tests protecting them. Start there when
