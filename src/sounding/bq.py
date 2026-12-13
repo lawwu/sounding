@@ -535,7 +535,8 @@ def dry_run(sql: str) -> dict:
             "usd_on_demand": price["max"] if price and price["min"] == price["max"] else None,
             "usd_on_demand_range": price, "price_basis": PRICE_BASIS,
             "referenced_tables": refs, "referenced_tables_complete": complete_refs and reliable,
-            "warnings": warnings, "source": "dry run (free; never executes SQL)", "receipt": receipt}
+            "warnings": warnings, "receipt": receipt,
+            "source": "dry run (free; never executes SQL)" if receipt["free"] else "dry run requested (free status unconfirmed)"}
 
 
 def _accuracy(stats: dict) -> str | None:

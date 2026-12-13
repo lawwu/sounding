@@ -154,7 +154,8 @@ def test_stdio_sample_disclosure_and_paid_opt_in(seed):
     async def check():
         # Keep even a validation regression offline.
         program = ("from sounding import bq, mcp_server; "
-                   "bq.query_opportunities = lambda *a, **kw: {'status': 'mock'}; "
+                   "bq.query_opportunities = lambda *a, **kw: {'opt_in': kw['allow_billed']}; "
+                   "bq.inspect_query_job = lambda *a, **kw: {'opt_in': kw['include_sql']}; "
                    "mcp_server.serve()")
         params = StdioServerParameters(command=sys.executable, args=["-c", program],
                                        env=dict(os.environ, SOUNDING_CATALOG=str(catalog.CATALOG)))
@@ -166,7 +167,15 @@ def test_stdio_sample_disclosure_and_paid_opt_in(seed):
                 assert not result.is_error and "stdio-marker" not in str(result)
                 saved = await session.call_tool("saved_preview_rows", table)
                 assert not saved.is_error and "stdio-marker" in str(saved)
-                for opt_in in (1, "yes", "true"):
-                    result = await session.call_tool("query_opportunities", {"location": "EU", "allow_billed": opt_in})
-                    assert result.is_error
+                for tool, args, flag in (
+                    ("query_opportunities", {"location": "EU"}, "allow_billed"),
+                    ("inspect_query_job", {"location": "EU", "job_id": "job"}, "include_sql"),
+                ):
+                    for opt_in in (1, "yes", "true"):
+                        result = await session.call_tool(tool, args | {flag: opt_in})
+                        assert result.is_error
+                    for options, expected in (({}, False), ({flag: False}, False), ({flag: True}, True)):
+                        result = await session.call_tool(tool, args | options)
+                        assert not result.is_error and result.content[0].type == "text"
+                        assert json.loads(result.content[0].text)["opt_in"] is expected
     asyncio.run(check())

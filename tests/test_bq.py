@@ -205,6 +205,7 @@ def test_unconfirmed_dry_run_receipt_is_flagged(monkeypatch, response):
     c.query.return_value = job
     out = bq.dry_run("SELECT id FROM `p.d.t`")
     assert out["receipt"]["free"] is False
+    assert "free status unconfirmed" in out["source"]
     assert any("did not confirm a free dry run" in w for w in out["warnings"])
 
 

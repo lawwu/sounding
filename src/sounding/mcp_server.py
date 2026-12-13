@@ -68,8 +68,8 @@ def create_server() -> MCPServer:
         return refresh_manager.snapshot()
 
     @app.tool(description="Literal substring search of harvested tables, columns and descriptions. "
-              "Local only; never calls BigQuery. Returns items and next_offset; pass next_offset as "
-              "offset for another page. Matching column paths are sampled (20 per table); "
+              "Local only. Returns items, next_offset and inventory_tables (the number searched by name only). "
+              "Pass next_offset as offset for another page. Matching column paths are sampled (20 per table). "
               "matched_column_count gives the full count. Descriptions are excerpts.")
     @tool_errors
     def search_catalog(q: Annotated[str, Field(max_length=2048)] = "",
@@ -191,8 +191,8 @@ def create_server() -> MCPServer:
               "a billed metadata scan; maximum_bytes_billed is enforced, but does not cap slot charges. "
               "Use rank_by=slot_ms for capacity workloads. Defaults to this identity's jobs; project scope "
               "requires jobs.listAll. Groups by normalized hash and excludes cached jobs, failures and "
-              "script parents. Findings are investigation leads, not proven savings. Completed reports "
-              "are saved locally; read query_opportunity_report to reuse them without another scan. "
+              "script parents. Findings are leads for investigation. Execution attempts, including failures, "
+              "are saved locally when possible. Read query_opportunity_report to reuse an existing receipt. "
               "No business SQL is executed or stored. Inspect status, warnings and receipt.")
     @tool_errors
     def query_opportunities(
