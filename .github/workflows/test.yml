@@ -16,10 +16,13 @@ jobs:
       # Apply the matrix selection to uv run as well as sync, overriding .python-version.
       UV_PYTHON: ${{ matrix.python }}
     steps:
-      - uses: lawwu/actions/checkout-uv@checkout-uv/v1.0.0
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: '24'
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: uv sync --locked
       - run: uv run --locked pytest
   browser:
@@ -28,7 +31,10 @@ jobs:
     env:
       UV_PYTHON: '3.14'
     steps:
-      - uses: lawwu/actions/checkout-uv@checkout-uv/v1.0.0
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Run browser regressions in Chromium
         run: |
           uv run --locked --group browser python -m playwright install --with-deps --only-shell chromium
@@ -36,6 +42,9 @@ jobs:
   ty:
     runs-on: ubuntu-latest
     steps:
-      - uses: lawwu/actions/checkout-uv@checkout-uv/v1.0.0
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: uv sync --locked
       - run: uv run --locked ty check
