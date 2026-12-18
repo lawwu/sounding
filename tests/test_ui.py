@@ -2,7 +2,6 @@ import errno
 import http.client
 import json
 import re
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
@@ -13,15 +12,9 @@ from conftest import column_row, table_row
 
 
 @pytest.fixture
-def server(seed):
+def server(ui_server, seed):
     seed([table_row("p.d.orders")], [column_row("hits.page.path", "p.d.orders")])
-    srv = ui.bind(0)
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    thread.start()
-    yield srv
-    srv.shutdown()
-    srv.server_close()
-    thread.join(timeout=5)
+    return ui_server
 
 
 def request(server, path, method="GET", body=None, headers=None, *, authorized=True):
@@ -54,13 +47,13 @@ def test_page_script_and_catalog_endpoints(server):
 
 
 @pytest.mark.parametrize("host",["attacker.invalid", "127.0.0.1", "127.0.0.1:1", "localhost.attacker.invalid:8765", "127.0.0.1:8765@attacker.invalid"])
-def test_rebinding_host_is_rejected(server,host):
-    assert request(server,"/api/search",headers={"Host":host})[0] == 403
-    assert request(server,"/",headers={"Host":host})[0] == 403
+def test_rebinding_host_is_rejected(ui_server,host):
+    assert request(ui_server,"/api/search",headers={"Host":host})[0] == 403
+    assert request(ui_server,"/",headers={"Host":host})[0] == 403
 
 
-def test_duplicate_host_is_rejected(server):
-    con=http.client.HTTPConnection("127.0.0.1",server.server_port)
+def test_duplicate_host_is_rejected(ui_server):
+    con=http.client.HTTPConnection("127.0.0.1",ui_server.server_port)
     con.putrequest("GET","/")
     con.putheader("Host","attacker.invalid")
     con.endheaders()
@@ -71,24 +64,24 @@ def test_duplicate_host_is_rejected(server):
 
 
 @pytest.mark.parametrize("path,body",[("/api/estimate",{"sql":"SELECT 1"}),("/api/column-costs",{"fqn":"p.d.orders"}),("/api/preview",{"fqn":"p.d.orders"}),("/api/refresh-sample",{"fqn":"p.d.orders"}),("/api/cost-report",{"hours":24}), ("/api/refresh",{"projects":["p"]}), ("/api/table-queries",{"table":"p.d.orders"}), ("/api/inspect-job",{"job_id":"j","location":"US"})])
-def test_simple_cross_origin_posts_never_invoke_bigquery(server,monkeypatch,path,body):
+def test_simple_cross_origin_posts_never_invoke_bigquery(ui_server,monkeypatch,path,body):
     action=Mock(side_effect=AssertionError("must reject before dispatch"))
     for name in ["dry_run","column_costs","preview","refresh_sample","cost_report", "table_queries", "inspect_query_job"]: monkeypatch.setattr(bq,name,action)
-    monkeypatch.setattr(server.refresh, 'start', action)
+    monkeypatch.setattr(ui_server.refresh, 'start', action)
     headers={"Origin":"https://attacker.invalid","Content-Type":"text/plain","Sec-Fetch-Site":"cross-site"}
-    assert request(server,path,"POST",json.dumps(body),headers,authorized=False)[0]==403
+    assert request(ui_server,path,"POST",json.dumps(body),headers,authorized=False)[0]==403
     # Even a known token does not permit a hostile origin or a simple content type.
-    assert request(server,path,"POST",json.dumps(body),headers)[0]==403
-    assert request(server,path,"POST",json.dumps(body),{"Content-Type":"text/plain"})[0]==415
+    assert request(ui_server,path,"POST",json.dumps(body),headers)[0]==403
+    assert request(ui_server,path,"POST",json.dumps(body),{"Content-Type":"text/plain"})[0]==415
     action.assert_not_called()
 
 
-def test_api_requires_token_and_preview_is_post_only(server):
-    assert request(server,"/api/search",authorized=False)[0]==403
-    assert request(server,"/api/search",headers={"X-Sounding-Token":"wrong"})[0]==403
-    assert request(server,"/api/preview?fqn=p.d.orders")[0]==404
-    assert request(server,"/api/search",headers={"Sec-Fetch-Site":"same-site"})[0]==403
-    assert request(server,"/api/estimate","OPTIONS")[0]==405
+def test_api_requires_token_and_preview_is_post_only(ui_server):
+    assert request(ui_server,"/api/search",authorized=False)[0]==403
+    assert request(ui_server,"/api/search",headers={"X-Sounding-Token":"wrong"})[0]==403
+    assert request(ui_server,"/api/preview?fqn=p.d.orders")[0]==404
+    assert request(ui_server,"/api/search",headers={"Sec-Fetch-Site":"same-site"})[0]==403
+    assert request(ui_server,"/api/estimate","OPTIONS")[0]==405
 
 
 def test_valid_actions_and_missing_table_errors(server,monkeypatch):
@@ -104,16 +97,16 @@ def test_valid_actions_and_missing_table_errors(server,monkeypatch):
 
 
 @pytest.mark.parametrize("body",["{", "[]", "null", "1", '{"sql":null}'])
-def test_malformed_payloads_have_json_errors(server,body):
-    status,_,body=request(server,"/api/estimate","POST",body)
+def test_malformed_payloads_have_json_errors(ui_server,body):
+    status,_,body=request(ui_server,"/api/estimate","POST",body)
     assert status==400 and "error" in json.loads(body)
 
 
-def test_body_limits_and_safe_errors(server,monkeypatch):
-    assert request(server,"/api/estimate","POST","",{"Content-Length":"-1"})[0]==413
-    assert request(server,"/api/estimate","POST","",{"Content-Length":str(ui.MAX_BODY+1)})[0]==413
+def test_body_limits_and_safe_errors(ui_server,monkeypatch):
+    assert request(ui_server,"/api/estimate","POST","",{"Content-Length":"-1"})[0]==413
+    assert request(ui_server,"/api/estimate","POST","",{"Content-Length":str(ui.MAX_BODY+1)})[0]==413
     monkeypatch.setattr(bq,"dry_run",Mock(side_effect=RuntimeError("/private/secret credentials@example.com token-value")))
-    status,_,body=request(server,"/api/estimate","POST",json.dumps({"sql":"SELECT 1"}))
+    status,_,body=request(ui_server,"/api/estimate","POST",json.dumps({"sql":"SELECT 1"}))
     assert status==500
     assert b"/private" not in body and b"credentials" not in body and b"token-value" not in body
 

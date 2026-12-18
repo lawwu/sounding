@@ -1,8 +1,9 @@
 import datetime as dt
+import threading
 
 import pytest
 
-from sounding import bq, catalog
+from sounding import bq, catalog, ui
 
 
 @pytest.fixture(autouse=True)
@@ -29,3 +30,17 @@ def seed():
         return catalog.save_snapshot(dataset, [table_row()] if tables is None else tables,
                                      [column_row()] if columns is None else columns)
     return save
+
+
+@pytest.fixture
+def ui_server():
+    """Fresh token and refresh manager per test, even for requests rejected before catalog access."""
+    with ui.bind(0) as server:
+        # shutdown() waits for the next poll. Avoid half a second per case.
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)

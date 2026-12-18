@@ -1,10 +1,8 @@
 """Offline Chromium regressions. Run with the optional browser dependency group."""
 
-import threading
-
 import pytest
 
-from sounding import bq, catalog, ui
+from sounding import bq, catalog
 from conftest import table_row
 
 sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
@@ -19,7 +17,7 @@ def chromium():
 
 
 @pytest.fixture
-def page(chromium, monkeypatch):
+def page(chromium, monkeypatch, ui_server):
     errors = []
     def offline():
         errors.append("unexpected Google client")
@@ -39,22 +37,17 @@ def page(chromium, monkeypatch):
         "dataset": "p.shop", "routines_status": "harvested", "models_status": "harvested"})
     catalog.save_snapshot("p.inventory", [table_row("p.inventory.t", metadata_level="inventory", num_bytes=None)], [], {
         "dataset": "p.inventory", "routines_status": "not_requested", "models_status": "not_requested"})
-    with ui.bind(0) as server:
-        thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
-        thread.start()
-        tab = chromium.new_page()
-        tab.set_default_timeout(8000)
-        tab.on("pageerror", lambda error: errors.append(str(error)))
-        try:
-            tab.goto(f"http://127.0.0.1:{server.server_port}/")
-            tab.locator('#list [data-fqn="p.shop.orders"]').wait_for()
-            tab.locator(".catalog-card").wait_for()
-            yield tab
-        finally:
-            tab.close()
-            server.shutdown()
-            thread.join(timeout=5)
-            assert not errors
+    tab = chromium.new_page()
+    tab.set_default_timeout(8000)
+    tab.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        tab.goto(f"http://127.0.0.1:{ui_server.server_port}/")
+        tab.locator('#list [data-fqn="p.shop.orders"]').wait_for()
+        tab.locator(".catalog-card").wait_for()
+        yield tab
+    finally:
+        tab.close()
+        assert not errors
 
 
 def open_orders(page):

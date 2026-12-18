@@ -654,9 +654,10 @@ uv run pytest
 
 The suite is offline and fails on unmocked BigQuery calls. Install Node.js 24+ for
 the JavaScript security, pagination and stale-response tests (run by pytest;
-skipped with an explicit reason if Node is missing). CI installs Node and runs the
-full suite. Tests also cover process/thread locks, rollback, Arrow field mapping,
-legacy catalogs, UTC round trips, price minimums, HTTP security, and MCP over stdio.
+skipped with an explicit reason if Node is missing). CI runs the Node suite once
+in the Python 3.14 job and the Python tests on both 3.14 and 3.15. Tests also
+cover process/thread locks, rollback, Arrow field mapping, legacy catalogs,
+UTC round trips, price minimums, HTTP security, and MCP over stdio.
 
 Chromium regressions run in CI on Python 3.14. They use a temporary catalog,
 a loopback server and simulated Google responses. To run them locally, install
