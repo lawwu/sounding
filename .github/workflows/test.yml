@@ -20,11 +20,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7.2.0
+        if: matrix.python == '3.14'
         with:
           node-version: '24'
       - uses: astral-sh/setup-uv@v10.4.2
       - run: uv sync --locked
-      - run: uv run --locked pytest
+      # test_frontend.py is the local pytest wrapper for this same Node suite.
+      - name: JavaScript regressions
+        if: matrix.python == '3.14'
+        run: node --test tests/ui.test.cjs
+      - run: uv run --locked pytest --deselect=tests/test_frontend.py::test_browser_javascript_regressions
   browser:
     # The locked Chromium build does not support Ubuntu 26.04 yet.
     runs-on: ubuntu-24.04
