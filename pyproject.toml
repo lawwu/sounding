@@ -20,7 +20,7 @@ sounding = "sounding.cli:main"
 
 [dependency-groups]
 browser = [
-    "playwright==1.59.0",
+    "playwright==1.65.3",
 ]
 dev = [
     "pytest>=8",
