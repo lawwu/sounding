@@ -847,6 +847,8 @@ def recommendations(con, project: str, *, dataset: str = "", table: str = "") ->
         if location and entry["location"] != location:
             continue
         fetched = dt.datetime.fromisoformat(entry["fetched_at"]) if entry["fetched_at"] else None
+        if fetched is not None and fetched.tzinfo is None:
+            fetched = fetched.replace(tzinfo=dt.UTC)  # TIMESTAMPTZ is stored in UTC
         entry["stale"] = entry["status"] != "harvested" or fetched is None or dt.datetime.now(dt.UTC) - fetched > dt.timedelta(hours=24)
         items = entry["items"] or []
         entry["items"] = [item for item in items if (not table or table in item["tables"])
