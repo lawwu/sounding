@@ -1,7 +1,8 @@
 """Every BigQuery call that feeds the local catalog. `source` holds the reads that need no catalog.
 
-Metadata, previews and user-SQL dry runs are free. The separate opt-in workload
-scan executes fixed INFORMATION_SCHEMA SQL with a byte cap; never business SQL.
+Metadata, previews and user-SQL dry runs are free. Two operations can be billed, each only
+on explicit opt-in and under a byte cap: the workload scan, which executes fixed
+INFORMATION_SCHEMA SQL, and compare_queries, which executes the two SELECTs it is given.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from google.auth.exceptions import GoogleAuthError
 from google.cloud import bigquery
 from requests.exceptions import RequestException
 
-from . import catalog, workload, recommendations
+from . import catalog, compare, workload, recommendations
 from .progress import Quiet
 from .errors import SoundingError, integer, text, public_error
 from .source import (PRICING_DOC, STORAGE_FIELDS, TABLE_DROP, _int, _iso, _ms, _partitioning, _ref,  # noqa: F401
@@ -502,6 +503,10 @@ def dry_run(sql: str) -> dict:
     connect = getattr(_column_worker, "connect", None)
     with (nullcontext(connect()) if connect else closing(client())) as c:
         job = c.query(sql, job_config=bigquery.QueryJobConfig(dry_run=True, use_query_cache=False))
+    return _estimate(job)
+
+
+def _estimate(job) -> dict:
     receipt = dry_run_receipt(job)
     reported = job.total_bytes_processed
     stats = job._properties.get("statistics", {}).get("query", {})
@@ -939,7 +944,16 @@ def query_opportunities(location: str, *, project: str | None = None, hours: int
         if not receipt["free"] or over_budget:
             result["status"] = "blocked"
             return result
-        _execute_scan(c, config, result)
+        def read(rows):
+            opportunities = [workload.opportunity(row) for row in map(_json_value, rows)]
+            count = rows[0]["total_candidates"] if rows else 0
+            result.update(opportunities=opportunities, total_candidates=count, truncated=count > len(rows))
+            if not rows:
+                warnings.append("No candidates in this scope. Check location, identity, window and thresholds. "
+                                "This does not establish zero project usage.")
+
+        result.update(opportunities=[], total_candidates=None, truncated=False)
+        _execute_once(c, config, result, read, noun="metadata", call="jobs.insert (INFORMATION_SCHEMA query)")
     try:
         return catalog.save_workload_report(result)
     except (Exception, KeyboardInterrupt):
@@ -950,20 +964,20 @@ def query_opportunities(location: str, *, project: str | None = None, hours: int
         return result
 
 
-def _execute_scan(c, config, report):
+def _execute_once(c, config, report, read_rows, *, noun: str, call: str, timeout_ms: int = 60_000):
     """Submit once. Keep enough evidence to resolve a lost response without resubmission."""
     execution = bigquery.QueryJobConfig.from_api_repr(config.to_api_repr())
     assert isinstance(execution, bigquery.QueryJobConfig)
     execution.dry_run = False
-    execution.job_timeout_ms = 60_000  # best effort, not a hard slot budget
+    execution.maximum_bytes_billed = report["max_bytes_billed"]  # never submitted without a cap
+    execution.job_timeout_ms = timeout_ms  # best effort, not a hard slot budget
     requested_id = "sounding_" + uuid.uuid4().hex
-    receipt = {"call": "jobs.insert (INFORMATION_SCHEMA query)", "free": False,
+    receipt = {"call": call, "free": False,
                "requested_job_id": requested_id, "job_id": None, "job_project": c.project,
                "location": report["location"], "maximum_bytes_billed": report["max_bytes_billed"],
                "billed_bytes": None, "processed_bytes": None, "slot_ms": None,
                "usd_on_demand_equivalent": None, "state": None}
-    report.update(status="failed", preview_receipt=report["receipt"], receipt=receipt,
-                  opportunities=[], total_candidates=None, truncated=False)
+    report.update(status="failed", preview_receipt=report["receipt"], receipt=receipt)
     try:
         job = c.query(report["sql"], job_config=execution, location=report["location"],
                       job_id=requested_id, job_retry=None, retry=None)
@@ -971,7 +985,7 @@ def _execute_scan(c, config, report):
         report["error"] = _scan_error(error)
         if isinstance(error, (BadRequest, Forbidden, NotFound, TooManyRequests)):
             receipt.update(submission="rejected", source="BigQuery rejected the submission.")
-            report["warnings"].append("The metadata job was rejected. No replacement was submitted.")
+            report["warnings"].append(f"The {noun} job was rejected. No replacement was submitted.")
         else:
             receipt.update(submission="unknown", source="No reliable submission response.")
             report["warnings"].append("Submission is uncertain. Inspect requested_job_id in the job project "
@@ -982,14 +996,8 @@ def _execute_scan(c, config, report):
     try:
         receipt.update(job_id=job.job_id or requested_id, job_project=job.project or c.project,
                        location=job.location or report["location"])
-        rows = [_json_value(row) for row in job.result()]
-        opportunities = [workload.opportunity(row) for row in rows]
-        count = rows[0]["total_candidates"] if rows else 0
-        report.update(status="complete", opportunities=opportunities, total_candidates=count,
-                      truncated=count > len(rows))
-        if not rows:
-            report["warnings"].append("No candidates in this scope. Check location, identity, window and thresholds. "
-                                      "This does not establish zero project usage.")
+        read_rows(list(job.result()))
+        report["status"] = "complete"
     except (Exception, KeyboardInterrupt) as error:
         report["error"] = _scan_error(error)
         report["warnings"].append("The scan did not return a complete result. Inspect the job ID for status and "
@@ -1013,6 +1021,89 @@ def _execute_scan(c, config, report):
         except (ValueError, TypeError, AttributeError, OverflowError):
             report["warnings"].append(f"BigQuery returned an unreadable {key} statistic.")
     receipt["usd_on_demand_equivalent"] = catalog.usd(receipt["billed_bytes"])
+
+
+def compare_queries(old_sql: str, new_sql: str, key: list[str], *, location: str | None = None,
+                    tolerance: float = compare.FLOAT_TOLERANCE, totals: bool = True,
+                    max_bytes_billed: int = compare.DEFAULT_MAX_BYTES, allow_billed: bool = False) -> dict:
+    """How the results of two SELECTs differ, as counts and totals. Row values are never returned.
+
+    By default everything is a free dry run, which already shows column changes and scan
+    sizes. With allow_billed, one aggregate query runs under maximumBytesBilled. Only a
+    statement BigQuery itself classifies as a SELECT is ever executed.
+    """
+    for sql, name in ((old_sql, "old_sql"), (new_sql, "new_sql")):
+        text(sql, name, MAX_SQL_LENGTH)
+    if location is not None:
+        workload.identifier(location, "location")
+    if not isinstance(key, list) or any(not isinstance(k, str) for k in key):
+        raise SoundingError("key must be a list of column names.")
+    if type(tolerance) not in (int, float) or not 0 <= tolerance < 1:
+        raise SoundingError("tolerance must be a number from 0 up to, but not including, 1.")
+    integer(max_bytes_billed, "max_bytes_billed", compare.MIN_BYTES, compare.MAX_BYTES)
+    if type(totals) is not bool or type(allow_billed) is not bool:
+        raise SoundingError("totals and allow_billed must be true or false.")
+    warnings: list[str] = []
+    config = bigquery.QueryJobConfig(dry_run=True, use_legacy_sql=False, use_query_cache=False,
+                                     labels={"sounding_action": "compare_queries"})
+
+    def plan_query(c, sql, name):
+        try:
+            job = c.query(sql, job_config=config, location=location, job_retry=None)
+        except BadRequest as error:
+            # The caller wrote this SQL, so BigQuery's message and line number tell them nothing private.
+            # Positions in the combined query would point at SQL they never saw.
+            reason = (error.errors or [{}])[0].get("message") or "Check its SQL."
+            hint = ("Give every column a name, and put nothing after a final semicolon."
+                    if name == "combined" else str(reason)[:500])
+            raise SoundingError(f"BigQuery rejected the {name} query. {hint}") from error
+        if job.statement_type != "SELECT":
+            raise SoundingError(f"The {name} query must be a single SELECT, not {job.statement_type or 'unknown SQL'}.")
+        return job
+
+    with _scan_client(warnings) as c:
+        old, new = plan_query(c, old_sql, "old"), plan_query(c, new_sql, "new")
+        plan = compare.plan(old.schema or (), new.schema or (), key)
+        sql = compare.comparison_sql(old_sql, new_sql, plan, float(tolerance), totals, quote_identifier)
+        both = plan_query(c, sql, "combined")
+        runs = {"old": old, "new": new, "comparison": both}
+        estimates = {name: _estimate(job) for name, job in runs.items()}
+        receipt = combine_receipts([e["receipt"] for e in estimates.values()])
+        reported = both.total_bytes_processed
+        result = {"status": "preview", "key": [k.name for k in plan.keys], "schema": compare.schema_changes(plan),
+                  "scans": {name: e["bytes"] for name, e in estimates.items()},
+                  "usd_on_demand_range": estimates["comparison"]["usd_on_demand_range"], "price_basis": PRICE_BASIS,
+                  "location": both.location or location, "job_project": c.project,
+                  "max_bytes_billed": max_bytes_billed, "max_scan_usd_on_demand": catalog.usd(max_bytes_billed),
+                  "tolerance": tolerance, "sql": sql, "warnings": warnings, "receipt": receipt}
+        warnings.append("The byte cap limits on-demand scan charges; it is not a capacity/slot spending cap.")
+        if estimates["comparison"]["bytes"] is None:
+            warnings.append("The scan estimate is unknown; zero or missing bytes do not mean execution is free. "
+                            "The byte cap still applies.")
+        stats = [job._properties.get("statistics", {}).get("query", {}) for job in runs.values()]
+        if any(q.get("referencedRoutines") for q in stats):
+            warnings.append("A query calls a function or model. The byte cap does not limit what a remote function "
+                            "or model charges.")
+        blocked = []
+        if any(q.get("externalServiceCosts") for q in stats):
+            blocked.append("A query uses a separately billed external service, which the byte cap cannot limit.")
+        if not receipt["free"]:
+            blocked.append("The preview did not confirm a free dry run.")
+        if reported is not None and reported > max_bytes_billed:
+            blocked.append("The estimated scan exceeds the cap. Filter both queries the same way, or raise the cap.")
+        warnings.extend(blocked)
+        if not allow_billed or blocked:
+            result["status"] = "blocked" if allow_billed else "preview"
+            return _json_value(result | {"markdown": compare.markdown(result)})
+        warnings.append("Queries that use the current time, random values or an unordered LIMIT can differ on every run.")
+
+        def read(rows):
+            result.update(compare.summarize(plan, dict(rows[0].items()), float(tolerance)))
+
+        result["verdict"] = None
+        _execute_once(c, config, result, read, noun="comparison", call="jobs.insert (result comparison)",
+                      timeout_ms=300_000)
+    return _json_value(result | {"markdown": compare.markdown(result)})
 
 
 def inspect_query_job(job_id: str, location: str, *, project: str | None = None,
