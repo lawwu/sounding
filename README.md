@@ -3,7 +3,8 @@
 Sailors took a sounding to measure the water's depth before going in. Sounding does the same
 for BigQuery: it shows what data exists, how big and fresh it is, how tables are shaped, and
 what a query may cost, all without running a paid query. An optional workload scan
-also identifies costly query patterns worth investigating, under an explicit byte cap.
+also identifies costly query patterns worth investigating, and an optional comparison shows
+how a changed query's results differ, each under an explicit byte cap.
 
 It harvests metadata into a local DuckDB catalog using only BigQuery's free calls. People
 read the catalog from the CLI and agents read it over MCP.
@@ -25,6 +26,7 @@ Sounding answers each question from the cheapest source that can.
 | Dry run | Estimated bytes, reported referenced tables, and estimate limitations | $0 |
 | REST `jobs.list` / `jobs.get` | Cost receipts and individual query execution details (`cost-report`, `inspect-job`) | $0 (API quota) |
 | INFORMATION_SCHEMA | Regional job history grouped into optimization candidates (`query-opportunities`) | **Opt-in only**, byte-capped; 10 MB minimum on demand, capacity queries consume slots, never cached. The metadata harvester does not use it. |
+| Your two SELECTs | How the results of an old and a new query differ (`compare`) | **Opt-in only**, byte-capped; the default is a free dry run that shows column changes and scan sizes |
 | Sampled profiles | `TABLESAMPLE` + `APPROX_*` | Billed: **not used yet** (planned as opt-in, capped, approved) |
 
 Two free tricks come from dry runs:
@@ -68,6 +70,7 @@ uv run sounding column-costs bigquery-public-data.thelook_ecommerce.order_items
 uv run sounding estimate 'SELECT * FROM `bigquery-public-data.stackoverflow.posts_questions`'
 uv run sounding preview bigquery-public-data.thelook_ecommerce.orders
 uv run sounding cost-report --hours 24        # what this identity was billed, with evidence
+uv run sounding compare old.sql new.sql --key order_id   # how two results differ; free preview
 ```
 
 The catalog lives at `~/.sounding/catalog.duckdb`. Set `SOUNDING_CATALOG` to put it elsewhere.
@@ -133,7 +136,7 @@ uv run sounding export --project my-project --dataset my-project.analytics
 
 Free BigQuery actions return a `receipt` showing the evidence that they cost nothing, and
 `sounding cost-report` shows the jobs this identity ran in the job project, with what was billed.
-Opt-in workload scans return their actual job ID, billed bytes and slot time instead.
+Opt-in workload scans and comparisons return their actual job ID, billed bytes and slot time instead.
 
 - **Dry runs** (estimate, cost guard, column costs): the receipt copies three fields
   from BigQuery's own response. `dry_run_confirmed` is `configuration.dryRun`,
@@ -151,11 +154,67 @@ Opt-in workload scans return their actual job ID, billed bytes and slot time ins
     `usd_on_demand` null. `known_billed_bytes` is the subtotal for
     `known_billed_jobs`. Inspect `unreachable`, `truncated` and
     `missing_billed_jobs` for gaps. A complete empty window still reports zero.
-  - Metadata, previews and dry runs create no jobs. Opt-in workload scans
-    create jobs and appear in this report.
+  - Metadata, previews and dry runs create no jobs. Opt-in workload scans and
+    comparisons create jobs and appear in this report.
   - A query run by any other tool in that project appears with its own billed bytes.
   - It does not show jobs billed to other projects or by other identities, and it
     prices at list rate, so your Cloud Billing report remains the final word.
+
+### Compare two versions of a query
+
+A changed query can run without error and still be wrong. `sounding compare` says how its
+result differs from the old one: rows added, lost or repeated, values changed in each column,
+and how each numeric total moved. The summary is Markdown, ready for a pull request.
+
+```bash
+git show main:orders.sql > old.sql
+uv run sounding compare old.sql orders.sql --key order_id                   # free: columns and scan sizes
+uv run sounding compare old.sql orders.sql --key order_id --allow-billed --max-bytes-billed 5GB
+```
+
+```text
+### ⚠️ Results differ
+
+| | Old | New | Change |
+| --- | ---: | ---: | ---: |
+| Rows | 200 | 207 | +7 |
+| Keys | 200 | 200 | 0 |
+
+Key: `order_id`. Of 193 keys compared value by value, 0 changed.
+
+- 7 keys have more rows than before. A join may be repeating rows.
+```
+
+- **Nothing runs by default.** The preview is three free dry runs. `--allow-billed` runs one
+  aggregate query under a byte cap: 1 GiB unless you set `--max-bytes-billed`, 1 TiB at most.
+  Only a statement BigQuery itself classifies as a `SELECT` can run.
+- **The key** names the columns that identify one row. Separate several with commas. Where a key
+  repeats, its rows are counted but not compared value by value. If nothing else differs, the
+  verdict is `inconclusive`, never `same`.
+- **No row values are printed**, only counts and totals. A total over very few rows, or a change
+  in one, can still reveal a value. `--no-totals` leaves totals out.
+- **`FLOAT64` values** within a relative 1e-9 count as equal, because reordering a sum moves the
+  last digits. `--tolerance` changes that. Arrays, structs and JSON are compared as text, so
+  element order matters.
+- **`--json`** prints every field, including the SQL that ran. Blocked and failed comparisons
+  exit with code 2.
+
+What it cannot tell you:
+
+- Queries that use the current time, random values or an unordered `LIMIT` differ on every run.
+- It compares one query at a time. If a change edits two linked tables, each comparison still
+  reads the tables as they are now.
+- The byte cap limits on-demand scan charges. It does not limit slots, or what a remote function
+  or model charges. A query whose dry run reports a separately billed service is refused.
+
+To try it on made-up data, write out the [synthetic shop](examples/synthetic_shop/shop.py). It
+holds ten pairs of queries, most with a planted fault such as a join that repeats rows. The rows
+are inside the queries, so BigQuery bills 0 bytes:
+
+```bash
+uv run python examples/synthetic_shop/shop.py /tmp/shop
+uv run sounding compare /tmp/shop/fanout/old.sql /tmp/shop/fanout/new.sql --key order_id --allow-billed
+```
 
 ### Find queries worth optimizing
 
@@ -526,6 +585,7 @@ discarded when the selection changes, and catalog text is escaped before display
 | `preview_rows`, `estimate_query_cost`, `cost_report` | Yes, free calls only; each result carries a receipt or job list |
 | `inspect_query_job` | Yes, free `jobs.get`; SQL is opt-in |
 | `query_opportunities` | Free preview by default; `allow_billed=true` executes one byte-capped metadata query |
+| `compare_query_results` | Free preview by default; `allow_billed=true` runs one byte-capped comparison of the two SELECTs and returns counts and totals, never rows |
 | `query_opportunity_report`, `list_query_opportunity_reports` | Never. Read the latest or an exact ID, or list saved attempts by project, location and scope |
 | `load_table_metadata` | Free schema and policy reads, without sample data |
 | `saved_preview_rows` | Never. Returns saved data only when explicitly requested |
@@ -578,6 +638,7 @@ and the Python MCP SDK is the reference implementation.
 6. Opt-in billed profiling behind a byte cap and approval, with results cached in the catalog
 7. ✅ Keep table metadata, dataset settings, routines, BigQuery ML models, row-access policies and cached partition/cluster recommendations
 8. ✅ Opt-in query opportunity scans, a saved-report browser and free job inspection. Workload trends are planned.
+9. ✅ Opt-in comparison of two versions of a query, as counts and totals
 
 ## Stability
 
@@ -591,8 +652,9 @@ any minor release may break things, and its release notes say so when it does. F
   allowance for added fields.
 - **The catalog file:** every 1.x release opens and upgrades every 1.x catalog in place.
   Query it through Sounding; its table layout is not part of the interface.
-- **The cost contract:** Sounding uses free calls by default. Executing fixed workload
-  monitoring SQL requires explicit opt-in and a byte cap; user-supplied SQL remains
+- **The cost contract:** Sounding uses free calls by default. Only two operations can be
+  billed, each on explicit opt-in and under a byte cap: the fixed workload monitoring SQL, and
+  `compare`, which runs the two SELECTs you give it. Everywhere else, user-supplied SQL remains
   dry-run only. Results carry cost evidence, and unknown cost remains unknown, never zero.
 
 - **`sounding.source`:** the function names, arguments and record keys described under
@@ -658,6 +720,10 @@ skipped with an explicit reason if Node is missing). CI runs the Node suite once
 in the Python 3.14 job and the Python tests on both 3.14 and 3.15. Tests also
 cover process/thread locks, rollback, Arrow field mapping, legacy catalogs,
 UTC round trips, price minimums, HTTP security, and MCP over stdio.
+
+Comparison tests execute the generated SQL in DuckDB against the synthetic shop, whose answer
+key comes from the faults it planted. `uv run scripts/validate_compare.py` checks the same
+answer key on real BigQuery. It needs credentials, and the queries read no tables.
 
 Chromium regressions run in CI on Python 3.14. They use a temporary catalog,
 a loopback server and simulated Google responses. To run them locally, install
