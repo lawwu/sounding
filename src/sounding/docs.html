@@ -14,7 +14,7 @@
     <p><b>Reload catalog</b> rereads the local file. <b>Refresh metadata</b> contacts BigQuery using existing Google credentials and saves new snapshots. A whole-project refresh discovers accessible, non-hidden datasets. Select several projects or datasets to refresh together; overlapping selections are deduplicated.</p>
     <p>Each dataset is published atomically. A failure retains its previous snapshot while other datasets finish. Datasets no longer visible in a project are retained locally. Refresh progress is saved beside the catalog and survives browser and server restarts. Status reads also follow newer imports from the CLI or another server after the local worker finishes. Interrupted imports can be resumed with the same targets, filters and mode.</p>
     <h3>Free metadata and explicit actions</h3>
-    <p>Metadata refresh, previews, job history and dry runs use free BigQuery API operations. Column-cost refresh runs one dry run per top-level column; user SQL never executes. Refreshing metadata does not recalculate saved column estimates.</p>
+    <p>Metadata refresh, previews, job history and dry runs use free BigQuery API operations. Column-cost refresh runs one dry run per top-level column. SQL entered in this UI never executes. Refreshing metadata does not recalculate saved column estimates.</p>
     <p>Schema badges mark partition columns, clustering order, declared keys and policy tags. Declared primary and foreign keys are not enforced by BigQuery. Ingestion-time partitioning uses virtual columns. Range bounds, partition expiry, labels, storage, table expiry and lineage are shown when present in the snapshot.</p>
     <h3>Models, policies and recommendations</h3>
     <p>Dataset pages list BigQuery models; open one for its type, input features, targets and remote model settings. Table pages include row-access policy names and expandable filter expressions. Membership lists are not collected. No model training, inference or policy changes run.</p>
@@ -77,6 +77,13 @@ sounding cost-report --hours 720
 sounding table-queries my-project.analytics.orders --days 30
 sounding table-queries my-project.analytics.orders --project job-project --scope project --rank-by slot_ms
 sounding inspect-job JOB_ID --project job-project --location US --include-sql</pre>
+    <h3>Compare two versions of a query</h3>
+    <pre># Free preview: column changes and scan sizes
+sounding compare old.sql new.sql --key order_id
+
+# Execute both SELECTs, only when a billed query is intended
+sounding compare old.sql new.sql --key order_id --allow-billed --max-bytes-billed 5GB</pre>
+    <p>Prints a Markdown summary of rows added, lost or repeated, values changed per column and numeric totals. Row values are never printed. The key names the columns that identify one row; a key that repeats makes the verdict <code>inconclusive</code>. The byte cap defaults to 1 GiB and does not limit slot, model or remote function charges.</p>
     <h3>Workload investigations</h3>
     <pre># Free preview of the capped monitoring scan
 sounding query-opportunities --location US --hours 720
@@ -107,6 +114,7 @@ sounding query-report REPORT_ID</pre>
       <tr><td><code>preview_rows</code>, <code>estimate_query_cost</code></td><td>Live previews and dry runs with receipts. Unknown estimates remain unknown.</td></tr>
       <tr><td><code>cost_report</code>, <code>table_query_history</code>, <code>inspect_query_job</code></td><td>Free job metadata. Table history defaults to 30 days; SQL inspection requires include_sql=true.</td></tr>
       <tr><td><code>query_opportunities</code></td><td>Free preview by default. allow_billed=true requires authorization for one capped metadata scan.</td></tr>
+      <tr><td><code>compare_query_results</code></td><td>Free preview by default. allow_billed=true requires authorization to run both SELECTs under a byte cap. Returns counts and totals, never rows.</td></tr>
       <tr><td><code>list_query_opportunity_reports</code>, <code>query_opportunity_report</code></td><td>List or open saved attempts without calling Google.</td></tr>
     </tbody></table></div>
     <p><code>describe_table</code> and <code>load_table_metadata</code> return sample status, timestamp and row count only. Use <code>saved_preview_rows</code> to read saved values. Boolean flags such as <code>allow_billed</code> and <code>include_sql</code> require JSON booleans.</p>

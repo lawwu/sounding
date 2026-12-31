@@ -10,7 +10,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field, StrictBool
 
-from . import bq, catalog, workload, refresh
+from . import bq, catalog, compare, workload, refresh
 from .errors import public_error
 
 
@@ -162,6 +162,27 @@ def create_server() -> MCPServer:
     @tool_errors
     def estimate_query_cost(sql: Annotated[str, Field(min_length=1, max_length=bq.MAX_SQL_LENGTH)]) -> dict:
         return bq.dry_run(sql)
+
+    @app.tool(description="How the results of an old and a new SELECT differ: rows added, lost or repeated, values changed "
+              "per column, and column totals. Use it to check a rewritten query before proposing it. Default is a FREE "
+              "dry run that shows column changes and scan sizes only. Set allow_billed=true only when the user has "
+              "authorized running both queries; max_bytes_billed is enforced, but does not cap slot, model or remote "
+              "function charges. `key` names the columns that identify one row in both results. Returns counts and "
+              "totals, never row values, though a total over very few rows can reveal one. verdict is same, different "
+              "or inconclusive; inconclusive means the key repeats, so choose a better one. `markdown` is a summary "
+              "for a pull request.")
+    @tool_errors
+    def compare_query_results(old_sql: Annotated[str, Field(min_length=1, max_length=bq.MAX_SQL_LENGTH)],
+                              new_sql: Annotated[str, Field(min_length=1, max_length=bq.MAX_SQL_LENGTH)],
+                              key: Annotated[list[str], Field(min_length=1, max_length=compare.MAX_KEYS)],
+                              location: Annotated[str | None, Field(max_length=256)] = None,
+                              totals: StrictBool = True,
+                              max_bytes_billed: Annotated[int, Field(ge=compare.MIN_BYTES, le=compare.MAX_BYTES)] = compare.DEFAULT_MAX_BYTES,
+                              allow_billed: StrictBool = False) -> dict:
+        result = bq.compare_queries(old_sql, new_sql, key, location=location, totals=totals,
+                                    max_bytes_billed=max_bytes_billed, allow_billed=allow_billed)
+        # The caller already has both queries. Repeating them would only fill its context.
+        return {k: v for k, v in result.items() if k != "sql"}
 
     @app.tool(description="Jobs this identity ran in the job project over the last `hours` (default 24, "
               "up to 4320), with BigQuery's billed bytes and an on-demand list-price total. Uses the free "

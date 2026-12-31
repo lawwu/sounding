@@ -11,6 +11,7 @@
   sounding routine <project.dataset.routine>
   sounding column-costs <project.dataset.table>   # one free dry run per column
   sounding estimate "<sql>"            # free dry run
+  sounding compare old.sql new.sql --key order_id   # how two results differ; free unless --allow-billed
   sounding preview <project.dataset.table>        # free tabledata.list
   sounding cost-report [--hours 24]    # jobs this identity ran in the job project, with billed bytes
   sounding table-queries project.dataset.table [--days 30]  # free job history
@@ -87,6 +88,20 @@ def _main() -> None:
     sub.add_parser("routine", help="one function or procedure, with its definition").add_argument("routine")
     sub.add_parser("column-costs", help="per-column scan bytes via dry runs").add_argument("table")
     sub.add_parser("estimate", help="dry-run a query").add_argument("sql")
+    from . import compare
+    comparison = sub.add_parser("compare", help="how the results of two queries differ; free preview unless --allow-billed")
+    comparison.add_argument("old", help="file holding the current SELECT")
+    comparison.add_argument("new", help="file holding the changed SELECT")
+    comparison.add_argument("--key", action="append", required=True,
+                            help="column that identifies a row; repeat or separate with commas for several")
+    comparison.add_argument("--allow-billed", action="store_true", help="run the comparison, under the byte cap")
+    comparison.add_argument("--max-bytes-billed", type=compare.byte_size, default=compare.DEFAULT_MAX_BYTES,
+                            help="scan cap such as 500MB or 20GB: default 1 GiB, maximum 1 TiB")
+    comparison.add_argument("--location", help="BigQuery location; by default BigQuery picks it from the tables")
+    comparison.add_argument("--tolerance", type=float, default=compare.FLOAT_TOLERANCE,
+                            help="relative difference to ignore in FLOAT64 columns (default 1e-9)")
+    comparison.add_argument("--no-totals", action="store_true", help="leave column totals out of the summary")
+    comparison.add_argument("--json", action="store_true", help="print every field, including the SQL, as JSON")
     sub.add_parser("preview", help="sample rows via tabledata.list").add_argument("table")
     report = sub.add_parser("cost-report", help="jobs run in the job project and what BigQuery billed (free)")
     report.add_argument("--hours", type=int, default=24, help="window to report, up to 4320 (180 days)")
@@ -134,6 +149,12 @@ def _main() -> None:
             p.error(f"Cannot read import targets: {error}")
     if a.cmd == "harvest" and not (a.datasets or a.project):
         p.error("harvest requires at least one dataset or --project PROJECT_ID")
+
+    if a.cmd == "compare":
+        try:
+            queries = [Path(a.old).read_text(), Path(a.new).read_text()]
+        except (OSError, UnicodeDecodeError) as error:
+            p.error(f"Cannot read a query: {error}")
 
     # Imports are deferred so `sounding --help` stays fast.
     if a.cmd == "mcp":
@@ -242,6 +263,16 @@ def _main() -> None:
         print(_receipt_line(result["receipt"]), file=sys.stderr)
     elif a.cmd == "estimate":
         print(json.dumps(bq.dry_run(a.sql), indent=2))
+    elif a.cmd == "compare":
+        result = bq.compare_queries(*queries, [k for keys in a.key for k in keys.split(",")], location=a.location,
+                                    tolerance=a.tolerance, totals=not a.no_totals,
+                                    max_bytes_billed=a.max_bytes_billed, allow_billed=a.allow_billed)
+        print(json.dumps(result, indent=2) if a.json else result["markdown"])
+        if result["status"] == "complete" and not a.json:
+            for warning in result["warnings"]:
+                print(f"note: {warning}", file=sys.stderr)
+        if result["status"] in ("blocked", "failed"):
+            raise SystemExit(2)
     elif a.cmd == "preview":
         print(json.dumps(bq.preview(a.table), indent=2, default=str))
     elif a.cmd == "cost-report":
